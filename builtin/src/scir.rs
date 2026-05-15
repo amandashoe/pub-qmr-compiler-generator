@@ -9,14 +9,14 @@ use serde::Serialize;
 
 use solver::{backend::{solve, solve_joint_optimize, solve_joint_optimize_parallel, solve_parallel}, structures::*, utils::*};
 #[derive(Debug, Serialize, Clone)]
-pub struct ScmrArchitecture {
+pub struct ScirArchitecture {
     pub width: usize,
     pub height: usize,
     pub alg_qubits: Vec<Location>,
     pub magic_state_qubits: Vec<Location>,
 }
 
-impl Architecture for ScmrArchitecture {
+impl Architecture for ScirArchitecture {
     fn locations(&self) -> Vec<Location> {
         return self.alg_qubits.clone();
     }
@@ -25,7 +25,7 @@ impl Architecture for ScmrArchitecture {
         return self.get_graph();
     }
 }
-impl ScmrArchitecture {
+impl ScirArchitecture {
     fn get_graph(&self) -> (Graph<Location, ()>, HashMap<Location, NodeIndex>) {
         let mut g = Graph::new();
         let mut index_map = HashMap::new();
@@ -72,7 +72,7 @@ impl ScmrArchitecture {
     }
 }
 
-pub fn compact_layout(alg_qubit_count: usize) -> ScmrArchitecture {
+pub fn compact_layout(alg_qubit_count: usize) -> ScirArchitecture {
     let width = (2 * alg_qubit_count.div_ceil(2)) + 1;
     let height = 5;
     let mut alg_qubits = Vec::new();
@@ -96,7 +96,7 @@ pub fn compact_layout(alg_qubit_count: usize) -> ScmrArchitecture {
     for i in (1..perimeter.len()).step_by(2) {
         magic_state_qubits.push(perimeter[i]);
     }
-    return ScmrArchitecture {
+    return ScirArchitecture {
         width,
         height,
         alg_qubits,
@@ -104,7 +104,7 @@ pub fn compact_layout(alg_qubit_count: usize) -> ScmrArchitecture {
     };
 }
 
-pub fn square_sparse_layout(alg_qubit_count: usize) -> ScmrArchitecture {
+pub fn square_sparse_layout(alg_qubit_count: usize) -> ScirArchitecture {
     let agc = alg_qubit_count as f64;
     let width = 2 * (agc.sqrt().ceil() as usize) + 3;
     let height = width;
@@ -131,7 +131,7 @@ pub fn square_sparse_layout(alg_qubit_count: usize) -> ScmrArchitecture {
     for i in (1..perimeter.len()).step_by(2) {
         magic_state_qubits.push(perimeter[i]);
     }
-    return ScmrArchitecture {
+    return ScirArchitecture {
         width,
         height,
         alg_qubits,
@@ -139,17 +139,17 @@ pub fn square_sparse_layout(alg_qubit_count: usize) -> ScmrArchitecture {
     };
 }
 #[derive(Debug, Serialize, Clone, Hash, PartialEq, Eq)]
-pub struct ScmrGateImplementation {
-    path: Vec<Location>,
+pub struct ScirGateImplementation {
+    ancillae: Vec<Location>,
 }
-impl GateImplementation for ScmrGateImplementation {}
+impl GateImplementation for ScirGateImplementation {}
 
-type ScmrStep = Step<ScmrGateImplementation>;
+type ScirStep = Step<ScirGateImplementation>;
 #[derive(Debug)]
 struct IdTransition;
-impl Transition<ScmrGateImplementation, ScmrArchitecture> for IdTransition {
-    fn apply(&self, step: &ScmrStep) -> ScmrStep {
-        return ScmrStep {
+impl Transition<ScirGateImplementation, ScirArchitecture> for IdTransition {
+    fn apply(&self, step: &ScirStep) -> ScirStep {
+        return ScirStep {
             implemented_gates: HashSet::new(),
             map: step.map.clone(),
         };
@@ -158,105 +158,28 @@ impl Transition<ScmrGateImplementation, ScmrArchitecture> for IdTransition {
         return "id".to_string();
     }
 
-    fn cost(&self, _arch: &ScmrArchitecture) -> f64 {
+    fn cost(&self, _arch: &ScirArchitecture) -> f64 {
         0.0
     }
 }
 
-fn scmr_transitions(_step: &ScmrStep) -> Vec<IdTransition> {
+fn scir_transitions(_step: &ScirStep) -> Vec<IdTransition> {
     return vec![IdTransition];
 }
 
-fn scmr_step_cost(_step: &ScmrStep, _arch: &ScmrArchitecture) -> f64 {
+fn scir_step_cost(_step: &ScirStep, _arch: &ScirArchitecture) -> f64 {
     return 1.0;
 }
 
-fn scmr_implement_gate(
-    step: &ScmrStep,
-    arch: &ScmrArchitecture,
+fn scir_implement_gate(
+    step: &ScirStep,
+    arch: &ScirArchitecture,
     gate: &Gate,
-) -> Option<ScmrGateImplementation> {
-    let (mut graph, mut loc_to_node) = arch.get_graph();
-    for loc in &arch.magic_state_qubits {
-        assert!(!arch.alg_qubits.clone().into_iter().any(|l| l == *loc));
-        let old_last = graph[graph.node_indices().last().unwrap()];
-        graph.remove_node(loc_to_node[loc]);
-        loc_to_node.insert(old_last, loc_to_node[loc]);
-        loc_to_node.remove(loc);
-    }
-    for loc in step.map.values().into_iter() {
-        let old_last = graph[graph.node_indices().last().unwrap()];
-        graph.remove_node(loc_to_node[loc]);
-        loc_to_node.insert(old_last, loc_to_node[loc]);
-        loc_to_node.remove(loc);
-    }
-    for loc in step
-        .implemented_gates
-        .iter()
-        .map(|x| x.implementation.path.clone())
-        .flatten()
-    {
-        let old_last = graph[graph.node_indices().last().unwrap()];
-        graph.remove_node(loc_to_node[&loc]);
-        loc_to_node.insert(old_last, loc_to_node[&loc]);
-        loc_to_node.remove(&loc);
-    }
-    let (starts, ends) = match &gate.operation {
-        Operation::CX => {
-            let (cpos, tpos) = (step.map[&gate.qubits[0]], step.map[&gate.qubits[1]]);
-            (
-                vertical_neighbors(cpos, arch.width, arch.height),
-                horizontal_neighbors(tpos, arch.width),
-            )
-        }
-        Operation::T => {
-            let pos = step.map[&gate.qubits[0]];
-            let target_neighbors = vertical_neighbors(pos, arch.width, arch.height);
-            let msf_neighors = arch
-                .magic_state_qubits
-                .clone()
-                .into_iter()
-                .map(|m| horizontal_neighbors(m, arch.width))
-                .flatten()
-                .collect();
-            (target_neighbors, msf_neighors)
-        }
-        _ => (vec![], vec![]),
-    };
-    let mut best: Option<(i32, Vec<NodeIndex>)> = None;
-
-    for start in &starts {
-        for end in &ends {
-            if loc_to_node.contains_key(start) && loc_to_node.contains_key(end) {
-                let res = petgraph::algo::astar(
-                    &graph,
-                    loc_to_node[&start],
-                    |finish| finish == loc_to_node[&end],
-                    |_e| 1,
-                    |_| 0,
-                );
-                if best.is_none()
-                    || ((&res).is_some() && &res.as_ref().unwrap().0 < &best.as_ref().unwrap().0)
-                {
-                    best = res;
-                }
-            }
-        }
-    }
-    return best.map(|(_cost, path)| ScmrGateImplementation {
-        path: path.into_iter().map(|n| graph[n]).collect(),
-    });
-}
-
-fn scmr_implement_gate_alt(
-    step: &ScmrStep,
-    arch: &ScmrArchitecture,
-    gate: &Gate,
-) -> impl Iterator<Item = ScmrGateImplementation> {
+) -> impl Iterator<Item = ScirGateImplementation> {
     let paths: Vec<_> = step
         .implemented_gates
         .iter()
-        .map(|x| x.implementation.path.clone())
+        .map(|x| x.implementation.ancillae.clone())
         .flatten()
         .collect();
     let mapped: Vec<_> = step.map.values().cloned().collect();
@@ -288,16 +211,16 @@ fn scmr_implement_gate_alt(
         }
         _ => (vec![], vec![]),
     };
-    all_paths(arch, starts, ends, blocked).map(|p| ScmrGateImplementation { path: p })
+    all_paths(arch, starts, ends, blocked).map(|p| ScirGateImplementation { ancillae: p })
 }
 
-fn mapping_heuristic(arch: &ScmrArchitecture, circ: &Circuit, map: &QubitMap) -> f64 {
+fn mapping_heuristic(arch: &ScirArchitecture, circ: &Circuit, map: &QubitMap) -> f64 {
     struct Range {
         x: (usize, usize),
         y: (usize, usize),
     }
     let mut overlaps = 0;
-    fn get_gate_range(gate: &Gate, arch: &ScmrArchitecture, map: &QubitMap) -> Range {
+    fn get_gate_range(gate: &Gate, arch: &ScirArchitecture, map: &QubitMap) -> Range {
         match &gate.operation {
             Operation::CX => {
                 let (ctrl_x, ctrl_y) = (
@@ -382,37 +305,37 @@ fn mapping_heuristic(arch: &ScmrArchitecture, circ: &Circuit, map: &QubitMap) ->
     return overlaps as f64;
 }
 
-pub fn scmr_solve(c: &Circuit, a: &ScmrArchitecture) -> CompilerResult<ScmrGateImplementation> {
+pub fn scir_solve(c: &Circuit, a: &ScirArchitecture) -> CompilerResult<ScirGateImplementation> {
     return solve(
         c,
         a,
-        &scmr_transitions,
-        &scmr_implement_gate_alt,
-        scmr_step_cost,
+        &scir_transitions,
+        &scir_implement_gate,
+        scir_step_cost,
         Some(mapping_heuristic),
         true,
     );
 }
 
-pub fn scmr_solve_par(c: &Circuit, a: &ScmrArchitecture) -> CompilerResult<ScmrGateImplementation> {
+pub fn scir_solve_par(c: &Circuit, a: &ScirArchitecture) -> CompilerResult<ScirGateImplementation> {
     return solve_parallel(
         c,
         a,
-        &scmr_transitions,
-        &scmr_implement_gate_alt,
-        scmr_step_cost,
+        &scir_transitions,
+        &scir_implement_gate,
+        scir_step_cost,
         Some(mapping_heuristic),
         true,
     );
 }
 
-pub fn scmr_solve_joint_optimize_parallel(c: &Circuit, a: &ScmrArchitecture) -> CompilerResult<ScmrGateImplementation> {
+pub fn scir_solve_joint_optimize_parallel(c: &Circuit, a: &ScirArchitecture) -> CompilerResult<ScirGateImplementation> {
         return solve_joint_optimize_parallel(
         c,
         a,
-        &scmr_transitions,
-        &scmr_implement_gate_alt,
-        scmr_step_cost,
+        &scir_transitions,
+        &scir_implement_gate,
+        scir_step_cost,
         Some(mapping_heuristic),
         true,
     );
