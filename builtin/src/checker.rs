@@ -98,6 +98,7 @@ fn check_realizations(
 /// Verifies that `next_step.map` equals the map you get by:
 ///   1. Applying each completed gate's `map_effect` to `step.map`.
 ///   2. Applying the transition identified by `transition_repr`.
+///   3. Applying map effects for any `in_progress` gates that finish by `next_step.time`.
 fn check_map_transition<T>(
     step: &ScirStep,
     next_step: &ScirStep,
@@ -110,38 +111,38 @@ fn check_map_transition<T>(
 ) where
     T: Transition<ScirGateImplementation, ScirArchitecture>,
 {
-    // Start from the current map and apply gate effects.
+    // Start from the current map and apply gate effects for gates completed this step.
     let mut expected_map = step.map.clone();
     let completed: Vec<_> = step.implemented_gates.iter().cloned().collect();
     crate::scir::apply_map_effects(&mut expected_map, &completed, registry);
 
-    // Apply the matching transition on top.
-    // TODO: when non-identity transitions exist (e.g. SWAPs), apply them here
-    // by matching on `transition_repr` rather than always using the first
-    // transition. For now `IdTransition` is the only transition so the map is
-    // unchanged after the transition step.
-    let after_transition_map = {
-        let intermediate_step = ScirStep {
+    // Apply the matching transition.
+    let intermediate_step = {
+        let pre_transition = ScirStep {
             time: step.time,
             map: expected_map,
             implemented_gates: step.implemented_gates.clone(),
             in_progress: step.in_progress.clone(),
         };
-        let candidates = transitions_fn(&intermediate_step);
+        let candidates = transitions_fn(&pre_transition);
         let matched: Option<&T> = transition_repr
             .and_then(|repr| candidates.iter().find(|t| t.repr() == repr));
         match matched {
-            Some(t) => t.apply(&intermediate_step).map,
-            None => {
-                // TODO: emit a dedicated error variant when the transition repr
-                // cannot be matched rather than falling back silently.
-                intermediate_step.map
-            }
+            Some(t) => t.apply(&pre_transition),
+            None => pre_transition,
         }
     };
 
+    // Apply map effects for any in_progress gates that finish by next_step.time.
+    let mut expected_map = intermediate_step.map.clone();
+    let deferred_done: Vec<_> = intermediate_step.in_progress.iter()
+        .filter(|(_, &finish_at)| finish_at <= next_step.time)
+        .map(|(ig, _)| ig.clone())
+        .collect();
+    crate::scir::apply_map_effects(&mut expected_map, &deferred_done, registry);
+
     // Compare expected vs recorded.
-    for (qubit, expected_ps) in &after_transition_map {
+    for (qubit, expected_ps) in &expected_map {
         let found = next_step.map.get(qubit).cloned();
         match &found {
             Some(ps) if ps == expected_ps => {}
@@ -170,7 +171,8 @@ mod tests {
 
         serde_json::to_writer(std::io::stdout(), &result).unwrap();
 
-        match check_result(&result, &arch, &registry, &scir_transitions) {
+        let transitions = |step: &crate::scir::ScirStep| scir_transitions(step, &arch);
+        match check_result(&result, &arch, &registry, &transitions) {
             Ok(()) => {}
             Err(errors) => panic!("checker found {} error(s): {:?}", errors.len(), errors),
         }

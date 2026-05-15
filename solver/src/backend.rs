@@ -41,7 +41,7 @@ fn isomorphism_map<T: Architecture>(c: &Circuit, arch: &T) -> Option<QubitMap> {
             .map(|(q, i)| {
                 let loc = graph[NodeIndex::new(*i)];
                 let patch_type = if alg_locs.contains(&loc) { PatchType::Algorithm } else { PatchType::Ancilla };
-                (interact_graph[NodeIndex::new(q)], PatchState { location: loc, patch_type, top_bottom: BoundaryType::X })
+                (interact_graph[NodeIndex::new(q)], PatchState { location: loc, patch_type, top_bottom: Some(BoundaryType::X) })
             })
             .collect()
     })
@@ -196,13 +196,22 @@ fn route<
     crit_table: &HashMap<usize, usize>,
     id: usize,
     duration_fn: &impl Fn(&Gate) -> usize,
-    map_effect_fn: &impl Fn(&Gate, &G) -> HashMap<Qubit, PatchState>,
+    map_effect_fn: &impl Fn(&Gate, &G, &QubitMap) -> HashMap<Qubit, PatchState>,
 ) -> CompilerResult<G> {
     let mut steps = Vec::new();
     let mut trans_taken = Vec::new();
+    // Extend algorithm-qubit map with ancilla entries for every unoccupied grid location.
+    let alg_locs: HashSet<Location> = map.values().map(|ps| ps.location).collect();
+    let (grid, _) = arch.graph();
+    let mut initial_map = map.clone();
+    for loc in grid.node_weights() {
+        if !alg_locs.contains(loc) {
+            initial_map.insert(Qubit::new_ancilla(*loc), PatchState::default_ancilla(*loc));
+        }
+    }
     let mut step_0 = Step {
         time: 0,
-        map: map.clone(),
+        map: initial_map,
         implemented_gates: HashSet::new(),
         in_progress: HashMap::new(),
     };
@@ -235,7 +244,6 @@ fn route<
     steps.push(step_0);
     while current_circ.gates.len() > 0 {
         let last = steps.last().unwrap();
-        let next_time = last.time + 1;
         let best = find_best_next_step(
             &current_circ,
             arch,
@@ -249,7 +257,6 @@ fn route<
             id,
             duration_fn,
             map_effect_fn,
-            next_time,
         );
         match best {
             Some((s, trans, _b)) => {
@@ -291,8 +298,7 @@ fn find_best_next_step<
     crit_table: &HashMap<usize, usize>,
     id: usize,
     duration_fn: &impl Fn(&Gate) -> usize,
-    map_effect_fn: &impl Fn(&Gate, &G) -> HashMap<Qubit, PatchState>,
-    next_step_number: usize,
+    map_effect_fn: &impl Fn(&Gate, &G, &QubitMap) -> HashMap<Qubit, PatchState>,
 ) -> Option<(Step<G>, R, f64)> {
     let mut best_options = Vec::new();
     let mut best_cost = std::f64::MAX;
@@ -305,8 +311,8 @@ fn find_best_next_step<
         routing_search_cool_rate = CONFIG.limited_search_cool_rates[id];
     }
     for trans in transitions(last_step) {
+        // time is set by trans.apply — each transition encodes its own duration
         let mut next_step = trans.apply(last_step);
-        next_step.time = next_step_number;
         next_step.apply_completions(map_effect_fn);
 
         if explore_routing_orders {
@@ -377,7 +383,7 @@ pub fn solve<
     mapping_heuristic: Option<fn(&A, &Circuit, &QubitMap) -> f64>,
     explore_routing_orders: bool,
     duration_fn: &impl Fn(&Gate) -> usize,
-    map_effect_fn: &impl Fn(&Gate, &G) -> HashMap<Qubit, PatchState>,
+    map_effect_fn: &impl Fn(&Gate, &G, &QubitMap) -> HashMap<Qubit, PatchState>,
 ) -> CompilerResult<G> {
     let crit_table = &build_criticality_table(c);
     match mapping_heuristic {
@@ -459,7 +465,7 @@ pub fn sabre_solve<
     mapping_heuristic: Option<fn(&A, &Circuit, &QubitMap) -> f64>,
     explore_routing_orders: bool,
     duration_fn: &impl Fn(&Gate) -> usize,
-    map_effect_fn: &impl Fn(&Gate, &G) -> HashMap<Qubit, PatchState>,
+    map_effect_fn: &impl Fn(&Gate, &G, &QubitMap) -> HashMap<Qubit, PatchState>,
 ) -> CompilerResult<G> {
     match serde_json::to_writer(std::fs::File::create("config_full.json").unwrap(), &*CONFIG) {
         Ok(_) => (),
@@ -553,7 +559,7 @@ pub fn solve_with_cached_heuristic<
     delta_on_move: impl Fn(&QubitMap, Move) -> f64,
     explore_routing_orders: bool,
     duration_fn: &impl Fn(&Gate) -> usize,
-    map_effect_fn: &impl Fn(&Gate, &G) -> HashMap<Qubit, PatchState>,
+    map_effect_fn: &impl Fn(&Gate, &G, &QubitMap) -> HashMap<Qubit, PatchState>,
 ) -> CompilerResult<G> {
     let crit_table = &build_criticality_table(c);
     let mut map = match mapping_heuristic {
@@ -644,7 +650,7 @@ pub fn solve_parallel<
     mapping_heuristic: Option<fn(&A, &Circuit, &QubitMap) -> f64>,
     explore_routing_orders: bool,
     duration_fn: &(impl Fn(&Gate) -> usize + Sync + Send),
-    map_effect_fn: &(impl Fn(&Gate, &G) -> HashMap<Qubit, PatchState> + Sync + Send),
+    map_effect_fn: &(impl Fn(&Gate, &G, &QubitMap) -> HashMap<Qubit, PatchState> + Sync + Send),
 ) -> CompilerResult<G> {
     (0..CONFIG.parallel_searches)
         .into_par_iter()
@@ -684,7 +690,7 @@ pub fn sabre_solve_parallel<
     mapping_heuristic: Option<fn(&A, &Circuit, &QubitMap) -> f64>,
     explore_routing_orders: bool,
     duration_fn: &(impl Fn(&Gate) -> usize + Sync + Send),
-    map_effect_fn: &(impl Fn(&Gate, &G) -> HashMap<Qubit, PatchState> + Sync + Send),
+    map_effect_fn: &(impl Fn(&Gate, &G, &QubitMap) -> HashMap<Qubit, PatchState> + Sync + Send),
 ) -> CompilerResult<G> {
     (0..CONFIG.parallel_searches)
         .into_par_iter()
@@ -726,7 +732,7 @@ pub fn solve_joint_optimize<
     explore_routing_orders: bool,
     id: usize,
     duration_fn: &impl Fn(&Gate) -> usize,
-    map_effect_fn: &impl Fn(&Gate, &G) -> HashMap<Qubit, PatchState>,
+    map_effect_fn: &impl Fn(&Gate, &G, &QubitMap) -> HashMap<Qubit, PatchState>,
 ) -> CompilerResult<G> {
     let start = Instant::now();
     // register SIGINT/SIGTERM handler
@@ -856,7 +862,7 @@ pub fn solve_joint_optimize_parallel<
     mapping_heuristic: Option<fn(&A, &Circuit, &QubitMap) -> f64>,
     explore_routing_orders: bool,
     duration_fn: &(impl Fn(&Gate) -> usize + Sync + Send),
-    map_effect_fn: &(impl Fn(&Gate, &G) -> HashMap<Qubit, PatchState> + Sync + Send),
+    map_effect_fn: &(impl Fn(&Gate, &G, &QubitMap) -> HashMap<Qubit, PatchState> + Sync + Send),
 ) -> CompilerResult<G> {
     (0..CONFIG.parallel_searches)
         .into_par_iter()

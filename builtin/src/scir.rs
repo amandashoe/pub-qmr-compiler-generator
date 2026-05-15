@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use itertools::Itertools;
 use petgraph::{graph::NodeIndex, Graph};
 use serde::Serialize;
+use rand::Rng;
 
 use solver::{backend::{solve, solve_joint_optimize_parallel, solve_parallel}, structures::*, utils::*};
 #[derive(Debug, Serialize, Clone)]
@@ -141,29 +142,106 @@ pub struct ScirGateImplementation {
 }
 impl GateImplementation for ScirGateImplementation {}
 
-type ScirStep = Step<ScirGateImplementation>;
+pub type ScirStep = Step<ScirGateImplementation>;
+
 #[derive(Debug)]
-pub struct IdTransition;
-impl Transition<ScirGateImplementation, ScirArchitecture> for IdTransition {
+pub struct ScirTransition {
+    pub gate: Option<ImplementedGate<ScirGateImplementation>>,
+    pub duration: usize,
+}
+
+impl Transition<ScirGateImplementation, ScirArchitecture> for ScirTransition {
     fn apply(&self, step: &ScirStep) -> ScirStep {
-        return ScirStep {
-            time: step.time,
-            implemented_gates: HashSet::new(),
+        let next_time = step.time + 1;
+        let mut in_progress = step.in_progress.clone();
+
+        if let Some(ig) = &self.gate {
+            let finish_at = next_time + self.duration;
+            in_progress.insert(ig.clone(), finish_at);
+        }
+
+        ScirStep {
+            time: next_time,
             map: step.map.clone(),
-            in_progress: step.in_progress.clone(),
-        };
+            implemented_gates: HashSet::new(),
+            in_progress,
+        }
     }
+
     fn repr(&self) -> String {
-        return "id".to_string();
+        match &self.gate {
+            None => "id".to_string(),
+            Some(ig) => {
+                let q = ig.gate.qubits[0].get_index();
+                let t = ig.implementation.ancillae.last().unwrap().get_index();
+                format!("move_q{}_to_{}", q, t)
+            }
+        }
     }
 
     fn cost(&self, _arch: &ScirArchitecture) -> f64 {
-        0.0
+        match &self.gate {
+            None => 0.0,
+            Some(_) => 2.0,
+        }
     }
 }
 
-pub fn scir_transitions(_step: &ScirStep) -> Vec<IdTransition> {
-    return vec![IdTransition];
+pub fn scir_transitions(step: &ScirStep, arch: &ScirArchitecture) -> Vec<ScirTransition> {
+    let registry = default_registry();
+    let move_duration = registry.get_def(&GateType::Move).map(|d| d.duration()).unwrap();
+    let mut transitions = vec![ScirTransition { gate: None, duration: 0 }];
+
+    let in_progress_qubits: HashSet<Qubit> = step.in_progress.keys()
+        .flat_map(|ig| ig.gate.qubits.iter().cloned())
+        .collect();
+    let in_progress_ancillae: HashSet<Location> = step.in_progress.keys()
+        .flat_map(|ig| ig.implementation.ancillae.iter().cloned())
+        .collect();
+    let alg_locs: HashSet<Location> = step.map.values()
+        .filter(|ps| ps.patch_type == PatchType::Algorithm)
+        .map(|ps| ps.location)
+        .collect();
+    let magic_locs: HashSet<Location> = arch.magic_state_qubits.iter().cloned().collect();
+
+    let (graph, index_map) = arch.graph();
+    let loc_index: HashMap<NodeIndex, Location> =
+        index_map.iter().map(|(l, i)| (*i, *l)).collect();
+
+    let is_free_ancilla = |loc: Location| {
+        !alg_locs.contains(&loc)
+            && !magic_locs.contains(&loc)
+            && !in_progress_ancillae.contains(&loc)
+    };
+
+    let mut rng = rand::thread_rng();
+
+    for (qubit, ps) in &step.map {
+        if qubit.is_ancilla() || in_progress_qubits.contains(qubit) {
+            continue;
+        }
+        let source_loc = ps.location;
+        let source_idx = index_map[&source_loc];
+        for neighbor_idx in graph.neighbors(source_idx) {
+            let neighbor_loc = loc_index[&neighbor_idx];
+            if is_free_ancilla(neighbor_loc) {
+                let anc_qubit = Qubit::new_ancilla(neighbor_loc);
+                let ig = ImplementedGate {
+                    gate: Gate {
+                        operation: Operation::Move,
+                        qubits: vec![*qubit, anc_qubit],
+                        id: rng.gen(), // TODO: in theory could have duplicates
+                    },
+                    // ancillae[0] = source (algorithm qubit's current location)
+                    // ancillae[1] = target (the adjacent ancilla location)
+                    implementation: ScirGateImplementation { ancillae: vec![source_loc, neighbor_loc] },
+                };
+                transitions.push(ScirTransition { gate: Some(ig), duration: move_duration });
+            }
+        }
+    }
+
+    transitions
 }
 
 fn scir_step_cost(_step: &ScirStep, _arch: &ScirArchitecture) -> f64 {
@@ -173,18 +251,23 @@ fn scir_step_cost(_step: &ScirStep, _arch: &ScirArchitecture) -> f64 {
 // ── Gate definitions ──────────────────────────────────────────────────────────
 
 fn blocked_locations(step: &ScirStep, arch: &ScirArchitecture) -> Vec<Location> {
-    // in_progress already contains all current-step gates (added during max_step)
-    // as well as any multi-step carry-forward gates, so we use it as the sole source.
+    use std::collections::HashSet;
     let paths: Vec<Location> = step
         .in_progress
         .keys()
         .flat_map(|x| x.implementation.ancillae.clone())
         .collect();
-    let mapped: Vec<_> = step.map.values().map(|ps| ps.location).collect();
-    mapped
+    // Only algorithm-qubit locations block routing paths; ancilla patches are free space.
+    let alg_mapped: Vec<_> = step.map.values()
+        .filter(|ps| ps.patch_type == PatchType::Algorithm)
+        .map(|ps| ps.location)
+        .collect();
+    let mut seen = HashSet::new();
+    alg_mapped
         .into_iter()
         .chain(arch.magic_state_qubits.iter().cloned())
         .chain(paths)
+        .filter(|loc| seen.insert(*loc))
         .collect()
 }
 
@@ -236,6 +319,41 @@ impl GateDef<ScirArchitecture, ScirGateImplementation> for TGateDef {
     // map_effect: default (T gate does not move qubits)
 }
 
+struct MoveGateDef;
+impl GateDef<ScirArchitecture, ScirGateImplementation> for MoveGateDef {
+    fn duration(&self) -> usize { 2 }
+
+    fn realizations(
+        &self,
+        _step: &ScirStep,
+        _arch: &ScirArchitecture,
+        _gate: &Gate,
+    ) -> Box<dyn Iterator<Item = ScirGateImplementation>> {
+        Box::new(std::iter::empty())
+    }
+
+    fn map_effect(
+        &self,
+        gate: &Gate,
+        implementation: &ScirGateImplementation,
+        map: &QubitMap,
+    ) -> HashMap<Qubit, PatchState> {
+        let alg_qubit = gate.qubits[0];
+        let anc_qubit = gate.qubits[1];
+        // ancillae[0] = source location; ancillae[1] = target location
+        let source_loc = implementation.ancillae[0];
+        let target_loc = implementation.ancillae[1];
+        let mut result = HashMap::new();
+        if let Some(alg_ps) = map.get(&alg_qubit) {
+            result.insert(alg_qubit, PatchState { location: target_loc, ..alg_ps.clone() });
+        }
+        if let Some(anc_ps) = map.get(&anc_qubit) {
+            result.insert(anc_qubit, PatchState { location: source_loc, ..anc_ps.clone() });
+        }
+        result
+    }
+}
+
 // ── Registry ──────────────────────────────────────────────────────────────────
 
 pub struct GateDefRegistry {
@@ -284,10 +402,10 @@ impl GateDefRegistry {
     }
 
     /// Returns a closure suitable for passing as `map_effect_fn` to solve functions.
-    pub fn map_effect_fn(&self) -> impl Fn(&Gate, &ScirGateImplementation) -> HashMap<Qubit, PatchState> + '_ {
-        |gate, implementation| {
+    pub fn map_effect_fn(&self) -> impl Fn(&Gate, &ScirGateImplementation, &QubitMap) -> HashMap<Qubit, PatchState> + '_ {
+        |gate, implementation, map| {
             self.get_def(&gate.gate_type())
-                .map(|def| def.map_effect(gate, implementation))
+                .map(|def| def.map_effect(gate, implementation, map))
                 .unwrap_or_default()
         }
     }
@@ -297,6 +415,7 @@ pub fn default_registry() -> GateDefRegistry {
     let mut r = GateDefRegistry::new();
     r.register(GateType::CX, CxGateDef);
     r.register(GateType::T, TGateDef);
+    r.register(GateType::Move, MoveGateDef);
     r
 }
 
@@ -310,7 +429,8 @@ pub fn apply_map_effects(
 ) {
     for ig in completed {
         if let Some(def) = registry.get_def(&ig.gate.gate_type()) {
-            map.extend(def.map_effect(&ig.gate, &ig.implementation));
+            let effect = def.map_effect(&ig.gate, &ig.implementation, map);
+            map.extend(effect);
         }
     }
 }
@@ -377,7 +497,8 @@ fn mapping_heuristic(arch: &ScirArchitecture, circ: &Circuit, map: &QubitMap) ->
                     y: y_range,
                 };
             }
-            Operation::PauliRot { axis, angle } => panic!("did not expect PauliRot gate"),
+            Operation::Move => panic!("did not expect Move gate"),
+            Operation::PauliRot { .. } => panic!("did not expect PauliRot gate"),
             Operation::PauliMeasurement { sign, axis } => {
                 panic!("did not expect PauliMeasure gate")
             }
@@ -408,10 +529,11 @@ fn mapping_heuristic(arch: &ScirArchitecture, circ: &Circuit, map: &QubitMap) ->
 
 pub fn scir_solve(c: &Circuit, a: &ScirArchitecture) -> CompilerResult<ScirGateImplementation> {
     let registry = default_registry();
+    let transitions = |step: &ScirStep| scir_transitions(step, a);
     return solve(
         c,
         a,
-        &scir_transitions,
+        &transitions,
         &registry.implement_gate_fn(),
         scir_step_cost,
         Some(mapping_heuristic),
@@ -423,10 +545,11 @@ pub fn scir_solve(c: &Circuit, a: &ScirArchitecture) -> CompilerResult<ScirGateI
 
 pub fn scir_solve_par(c: &Circuit, a: &ScirArchitecture) -> CompilerResult<ScirGateImplementation> {
     let registry = default_registry();
+    let transitions = |step: &ScirStep| scir_transitions(step, a);
     return solve_parallel(
         c,
         a,
-        &scir_transitions,
+        &transitions,
         registry.implement_gate_fn(),
         scir_step_cost,
         Some(mapping_heuristic),
@@ -438,10 +561,11 @@ pub fn scir_solve_par(c: &Circuit, a: &ScirArchitecture) -> CompilerResult<ScirG
 
 pub fn scir_solve_joint_optimize_parallel(c: &Circuit, a: &ScirArchitecture) -> CompilerResult<ScirGateImplementation> {
     let registry = default_registry();
+    let transitions = |step: &ScirStep| scir_transitions(step, a);
     return solve_joint_optimize_parallel(
         c,
         a,
-        &scir_transitions,
+        &transitions,
         registry.implement_gate_fn(),
         scir_step_cost,
         Some(mapping_heuristic),

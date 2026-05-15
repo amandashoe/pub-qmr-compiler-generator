@@ -99,6 +99,7 @@ dependencies = [
  "clap",
  "itertools 0.14.0",
  "petgraph",
+ "rand 0.8.5",
  "rustworkx-core",
  "serde",
  "serde_json",

@@ -16,20 +16,29 @@ use std::ops::Mul;
 use std::ops::Sub;
 
 #[derive(Hash, PartialEq, Eq, Clone, Copy, Debug, Serialize)]
-pub struct Qubit(usize);
+pub struct Qubit(isize);
 impl Qubit {
     pub fn new(i: usize) -> Self {
-        return Qubit(i);
+        Qubit(i as isize)
     }
+    /// Creates an ancilla qubit with a negative ID derived from `loc`.
+    /// Ancilla IDs are `-(location_index + 1)`, ensuring they're always negative.
+    pub fn new_ancilla(loc: Location) -> Self {
+        Qubit(-(loc.get_index() as isize) - 1)
+    }
+    /// Returns the index for algorithm qubits. Do not call on ancilla qubits.
     pub fn get_index(&self) -> usize {
-        return self.0;
+        self.0 as usize
+    }
+    pub fn is_ancilla(&self) -> bool {
+        self.0 < 0
     }
 }
 
 impl<T> Index<Qubit> for Vec<T> {
     type Output = T;
 
-    fn index(&self, q : Qubit) -> &Self::Output {
+    fn index(&self, q: Qubit) -> &Self::Output {
         &self[q.get_index()]
     }
 }
@@ -136,16 +145,21 @@ pub struct PatchState {
     pub location: Location,
     pub patch_type: PatchType,
     /// Top and bottom boundary type; left/right are always the opposite.
-    pub top_bottom: BoundaryType,
+    /// `None` for ancilla patches, which have no logical boundaries.
+    pub top_bottom: Option<BoundaryType>,
 }
 
 impl PatchState {
-    pub fn left_right(&self) -> BoundaryType {
-        self.top_bottom.opposite()
+    pub fn left_right(&self) -> Option<BoundaryType> {
+        self.top_bottom.as_ref().map(|b| b.opposite())
     }
 
     pub fn default_alg(location: Location) -> Self {
-        PatchState { location, patch_type: PatchType::Algorithm, top_bottom: BoundaryType::X }
+        PatchState { location, patch_type: PatchType::Algorithm, top_bottom: Some(BoundaryType::X) }
+    }
+
+    pub fn default_ancilla(location: Location) -> Self {
+        PatchState { location, patch_type: PatchType::Ancilla, top_bottom: None }
     }
 }
 
@@ -172,6 +186,7 @@ pub enum PauliTerm {
 pub enum Operation {
     CX,
     T,
+    Move,
     PauliRot {
         axis: Vec<PauliTerm>,
         angle: (isize, usize),
@@ -185,6 +200,7 @@ pub enum Operation {
 pub enum GateType {
     CX,
     T,
+    Move,
     PauliRot,
     PauliMeasurement,
 }
@@ -199,7 +215,7 @@ pub struct Gate {
 impl Gate {
     fn filter_by_pauli_term(&self, term: &PauliTerm) -> Vec<Qubit> {
         match &self.operation {
-            Operation::CX | Operation::T => vec![],
+            Operation::CX | Operation::T | Operation::Move => vec![],
             Operation::PauliRot { axis, .. } | Operation::PauliMeasurement { axis, .. } => (0
                 ..axis.len())
                 .filter(|i| axis[*i] == *term)
@@ -224,8 +240,9 @@ impl Gate {
         match &self.operation {
             Operation::CX => GateType::CX,
             Operation::T => GateType::T,
-            Operation::PauliRot { axis, angle } => GateType::PauliRot,
-            Operation::PauliMeasurement { sign, axis } => GateType::PauliMeasurement,
+            Operation::Move => GateType::Move,
+            Operation::PauliRot { .. } => GateType::PauliRot,
+            Operation::PauliMeasurement { .. } => GateType::PauliMeasurement,
         }
     }
 }
@@ -335,9 +352,16 @@ pub trait GateDef<A: Architecture, I: GateImplementation> {
         gate: &Gate,
     ) -> Box<dyn Iterator<Item = I>>;
 
-    /// Returns the patch state entries that change once this gate completes.
-    /// The caller merges these into the existing map. Default: no change.
-    fn map_effect(&self, _gate: &Gate, _implementation: &I) -> HashMap<Qubit, PatchState> {
+    /// Returns updated PatchState entries for qubits that change when this gate completes.
+    /// `map` is the current qubit map, available so implementations can preserve existing
+    /// fields (e.g. boundary type) and only change what needs to change.
+    /// Default: no change.
+    fn map_effect(
+        &self,
+        _gate: &Gate,
+        _implementation: &I,
+        _map: &QubitMap,
+    ) -> HashMap<Qubit, PatchState> {
         HashMap::new()
     }
 }
@@ -370,7 +394,7 @@ where
 impl<G: GateImplementation> Step<G> {
     pub fn apply_completions(
         &mut self,
-        map_effect_fn: &impl Fn(&Gate, &G) -> HashMap<Qubit, PatchState>,
+        map_effect_fn: &impl Fn(&Gate, &G, &QubitMap) -> HashMap<Qubit, PatchState>,
     ) {
         let done: Vec<ImplementedGate<G>> = self.in_progress.iter()
             .filter(|(_, &finish)| finish <= self.time)
@@ -378,7 +402,8 @@ impl<G: GateImplementation> Step<G> {
             .collect();
         for ig in done {
             self.in_progress.remove(&ig);
-            self.map.extend(map_effect_fn(&ig.gate, &ig.implementation));
+            let effect = map_effect_fn(&ig.gate, &ig.implementation, &self.map);
+            self.map.extend(effect);
         }
     }
 
@@ -388,7 +413,7 @@ impl<G: GateImplementation> Step<G> {
         arch: &A,
         implement_gate: &impl Fn(&Step<G>, &A, &Gate) -> I,
         duration_fn: &impl Fn(&Gate) -> usize,
-        map_effect_fn: &impl Fn(&Gate, &G) -> HashMap<Qubit, PatchState>,
+        map_effect_fn: &impl Fn(&Gate, &G, &QubitMap) -> HashMap<Qubit, PatchState>,
     ) {
         assert!(self.implemented_gates.is_empty());
         for gate in executable {
@@ -418,7 +443,7 @@ impl<G: GateImplementation> Step<G> {
         routing_search_term_temp: f64,
         routing_search_cool_rate: f64,
         duration_fn: &impl Fn(&Gate) -> usize,
-        map_effect_fn: &impl Fn(&Gate, &G) -> HashMap<Qubit, PatchState>,
+        map_effect_fn: &impl Fn(&Gate, &G, &QubitMap) -> HashMap<Qubit, PatchState>,
     ) {
         assert!(self.implemented_gates.is_empty());
         let mut best_total_criticality = 0;
@@ -484,7 +509,7 @@ impl<G: GateImplementation> Step<G> {
         arch: &A,
         implement_gate: impl Fn(&Step<G>, &A, &Gate) -> I,
         duration_fn: &impl Fn(&Gate) -> usize,
-        map_effect_fn: &impl Fn(&Gate, &G) -> HashMap<Qubit, PatchState>,
+        map_effect_fn: &impl Fn(&Gate, &G, &QubitMap) -> HashMap<Qubit, PatchState>,
     ) {
         assert!(self.implemented_gates.is_empty());
         let orders = executable.iter().cloned().permutations(executable.len());
@@ -681,7 +706,7 @@ mod tests {
             Some(MockImpl { remote: true })
         };
 
-        step.max_step(&gates, &arch, &budgeted, &|_| 1, &|_, _| HashMap::new());
+        step.max_step(&gates, &arch, &budgeted, &|_| 1, &|_, _, _| HashMap::new());
         assert_eq!(step.implemented_gates.len(), 0,
             "Expected all remote gates deferred with budget=0, but {} were implemented",
             step.implemented_gates.len());
@@ -704,7 +729,7 @@ mod tests {
             Some(MockImpl { remote: true })
         };
 
-        step.max_step(&gates, &arch, &budgeted, &|_| 1, &|_, _| HashMap::new());
+        step.max_step(&gates, &arch, &budgeted, &|_| 1, &|_, _, _| HashMap::new());
         assert_eq!(step.implemented_gates.len(), 3,
             "Expected all 3 remote gates with budget=40, got {}",
             step.implemented_gates.len());
@@ -727,7 +752,7 @@ mod tests {
             Some(MockImpl { remote: true })
         };
 
-        step.max_step(&gates, &arch, &budgeted, &|_| 1, &|_, _| HashMap::new());
+        step.max_step(&gates, &arch, &budgeted, &|_| 1, &|_, _, _| HashMap::new());
         assert_eq!(step.implemented_gates.len(), 1,
             "Expected exactly 1 remote gate with budget=1, got {}",
             step.implemented_gates.len());
@@ -745,7 +770,7 @@ mod tests {
             Some(MockImpl { remote: false })
         };
 
-        step.max_step(&gates, &arch, &local_realize, &|_| 1, &|_, _| HashMap::new());
+        step.max_step(&gates, &arch, &local_realize, &|_| 1, &|_, _, _| HashMap::new());
         // All 3 local gates should be scheduled regardless of Bell pair budget
         assert_eq!(step.implemented_gates.len(), 3,
             "Local gates should not be limited by Bell pair budget");

@@ -630,7 +630,7 @@ pub fn build_interaction_graph(c: &Circuit) -> Graph<Qubit, usize> {
                 g.update_edge(*ctrl_loc, *tar_loc, 0);
                 g.update_edge(*tar_loc, *ctrl_loc, 0);
             }
-            Operation::T => continue,
+            Operation::T | Operation::Move => continue,
             Operation::PauliRot { axis, angle: _ }
             | Operation::PauliMeasurement { sign: _, axis } => {
                 // Iterate through all pairs of indices where the axis isn't PauliI
