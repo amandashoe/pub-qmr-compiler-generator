@@ -147,8 +147,10 @@ pub struct IdTransition;
 impl Transition<ScirGateImplementation, ScirArchitecture> for IdTransition {
     fn apply(&self, step: &ScirStep) -> ScirStep {
         return ScirStep {
+            time: step.time,
             implemented_gates: HashSet::new(),
             map: step.map.clone(),
+            in_progress: step.in_progress.clone(),
         };
     }
     fn repr(&self) -> String {
@@ -171,9 +173,11 @@ fn scir_step_cost(_step: &ScirStep, _arch: &ScirArchitecture) -> f64 {
 // ── Gate definitions ──────────────────────────────────────────────────────────
 
 fn blocked_locations(step: &ScirStep, arch: &ScirArchitecture) -> Vec<Location> {
+    // in_progress already contains all current-step gates (added during max_step)
+    // as well as any multi-step carry-forward gates, so we use it as the sole source.
     let paths: Vec<Location> = step
-        .implemented_gates
-        .iter()
+        .in_progress
+        .keys()
         .flat_map(|x| x.implementation.ancillae.clone())
         .collect();
     let mapped: Vec<_> = step.map.values().map(|ps| ps.location).collect();
@@ -187,7 +191,7 @@ fn blocked_locations(step: &ScirStep, arch: &ScirArchitecture) -> Vec<Location> 
 struct CxGateDef;
 impl GateDef<ScirArchitecture, ScirGateImplementation> for CxGateDef {
     fn duration(&self) -> usize {
-        1
+        4
     }
 
     fn realizations(
@@ -209,7 +213,7 @@ impl GateDef<ScirArchitecture, ScirGateImplementation> for CxGateDef {
 struct TGateDef;
 impl GateDef<ScirArchitecture, ScirGateImplementation> for TGateDef {
     fn duration(&self) -> usize {
-        1
+        4
     }
 
     fn realizations(
@@ -271,6 +275,20 @@ impl GateDefRegistry {
                 Some(def) => def.realizations(step, arch, gate),
                 None => panic!("no implementation found for gate type {:?}", gate.gate_type()),
             }
+        }
+    }
+
+    /// Returns a closure suitable for passing as `duration_fn` to solve functions.
+    pub fn duration_fn(&self) -> impl Fn(&Gate) -> usize + '_ {
+        |gate| self.duration(gate)
+    }
+
+    /// Returns a closure suitable for passing as `map_effect_fn` to solve functions.
+    pub fn map_effect_fn(&self) -> impl Fn(&Gate, &ScirGateImplementation) -> HashMap<Qubit, PatchState> + '_ {
+        |gate, implementation| {
+            self.get_def(&gate.gate_type())
+                .map(|def| def.map_effect(gate, implementation))
+                .unwrap_or_default()
         }
     }
 }
@@ -398,6 +416,8 @@ pub fn scir_solve(c: &Circuit, a: &ScirArchitecture) -> CompilerResult<ScirGateI
         scir_step_cost,
         Some(mapping_heuristic),
         true,
+        &registry.duration_fn(),
+        &registry.map_effect_fn(),
     );
 }
 
@@ -407,10 +427,12 @@ pub fn scir_solve_par(c: &Circuit, a: &ScirArchitecture) -> CompilerResult<ScirG
         c,
         a,
         &scir_transitions,
-        &registry.implement_gate_fn(),
+        registry.implement_gate_fn(),
         scir_step_cost,
         Some(mapping_heuristic),
         true,
+        &registry.duration_fn(),
+        &registry.map_effect_fn(),
     );
 }
 
@@ -420,9 +442,11 @@ pub fn scir_solve_joint_optimize_parallel(c: &Circuit, a: &ScirArchitecture) -> 
         c,
         a,
         &scir_transitions,
-        &registry.implement_gate_fn(),
+        registry.implement_gate_fn(),
         scir_step_cost,
         Some(mapping_heuristic),
         true,
+        &registry.duration_fn(),
+        &registry.map_effect_fn(),
     );
 }

@@ -195,13 +195,18 @@ fn route<
     explore_routing_orders: bool,
     crit_table: &HashMap<usize, usize>,
     id: usize,
+    duration_fn: &impl Fn(&Gate) -> usize,
+    map_effect_fn: &impl Fn(&Gate, &G) -> HashMap<Qubit, PatchState>,
 ) -> CompilerResult<G> {
     let mut steps = Vec::new();
     let mut trans_taken = Vec::new();
     let mut step_0 = Step {
+        time: 0,
         map: map.clone(),
         implemented_gates: HashSet::new(),
+        in_progress: HashMap::new(),
     };
+    step_0.apply_completions(map_effect_fn);
     let mut current_circ = c.clone();
     let mut cost = step_cost(&step_0, arch);
     let executable = &c.get_front_layer();
@@ -220,24 +225,31 @@ fn route<
             routing_search_initial_temp,
             routing_search_term_temp,
             routing_search_cool_rate,
+            duration_fn,
+            map_effect_fn,
         );
     } else {
-        step_0.max_step(executable, arch, &implement_gate);
+        step_0.max_step(executable, arch, &implement_gate, duration_fn, map_effect_fn);
     }
     current_circ.remove_gates(&(step_0.gates()));
     steps.push(step_0);
     while current_circ.gates.len() > 0 {
+        let last = steps.last().unwrap();
+        let next_time = last.time + 1;
         let best = find_best_next_step(
             &current_circ,
             arch,
             &transitions,
             &implement_gate,
-            steps.last().unwrap(),
+            last,
             step_cost,
             &map_eval,
             explore_routing_orders,
             &crit_table,
             id,
+            duration_fn,
+            map_effect_fn,
+            next_time,
         );
         match best {
             Some((s, trans, _b)) => {
@@ -278,6 +290,9 @@ fn find_best_next_step<
     explore_routing_orders: bool,
     crit_table: &HashMap<usize, usize>,
     id: usize,
+    duration_fn: &impl Fn(&Gate) -> usize,
+    map_effect_fn: &impl Fn(&Gate, &G) -> HashMap<Qubit, PatchState>,
+    next_step_number: usize,
 ) -> Option<(Step<G>, R, f64)> {
     let mut best_options = Vec::new();
     let mut best_cost = std::f64::MAX;
@@ -291,6 +306,8 @@ fn find_best_next_step<
     }
     for trans in transitions(last_step) {
         let mut next_step = trans.apply(last_step);
+        next_step.time = next_step_number;
+        next_step.apply_completions(map_effect_fn);
 
         if explore_routing_orders {
             next_step.max_step_all_orders(
@@ -301,9 +318,11 @@ fn find_best_next_step<
                 routing_search_initial_temp,
                 routing_search_term_temp,
                 routing_search_cool_rate,
+                duration_fn,
+                map_effect_fn,
             );
         } else {
-            next_step.max_step(&executable, arch, &implement_gate);
+            next_step.max_step(&executable, arch, &implement_gate, duration_fn, map_effect_fn);
         }
         let s_cost = step_cost(&next_step, arch);
         let t_cost = trans.cost(arch);
@@ -357,6 +376,8 @@ pub fn solve<
     step_cost: fn(&Step<G>, &A) -> f64,
     mapping_heuristic: Option<fn(&A, &Circuit, &QubitMap) -> f64>,
     explore_routing_orders: bool,
+    duration_fn: &impl Fn(&Gate) -> usize,
+    map_effect_fn: &impl Fn(&Gate, &G) -> HashMap<Qubit, PatchState>,
 ) -> CompilerResult<G> {
     let crit_table = &build_criticality_table(c);
     match mapping_heuristic {
@@ -400,6 +421,8 @@ pub fn solve<
                 explore_routing_orders,
                 crit_table,
                 0,
+                duration_fn,
+                map_effect_fn,
             );
         }
         None => {
@@ -415,6 +438,8 @@ pub fn solve<
                 explore_routing_orders,
                 crit_table,
                 0,
+                duration_fn,
+                map_effect_fn,
             );
         }
     }
@@ -433,6 +458,8 @@ pub fn sabre_solve<
     step_cost: fn(&Step<G>, &A) -> f64,
     mapping_heuristic: Option<fn(&A, &Circuit, &QubitMap) -> f64>,
     explore_routing_orders: bool,
+    duration_fn: &impl Fn(&Gate) -> usize,
+    map_effect_fn: &impl Fn(&Gate, &G) -> HashMap<Qubit, PatchState>,
 ) -> CompilerResult<G> {
     match serde_json::to_writer(std::fs::File::create("config_full.json").unwrap(), &*CONFIG) {
         Ok(_) => (),
@@ -489,6 +516,8 @@ pub fn sabre_solve<
                 explore_routing_orders,
                 crit_table,
                 0,
+                duration_fn,
+                map_effect_fn,
             );
             map = res.steps.last().unwrap().map.clone();
         }
@@ -504,6 +533,8 @@ pub fn sabre_solve<
         explore_routing_orders,
         crit_table,
         0,
+        duration_fn,
+        map_effect_fn,
     );
 }
 
@@ -521,6 +552,8 @@ pub fn solve_with_cached_heuristic<
     mapping_heuristic: Option<fn(&A, &Circuit, &QubitMap) -> f64>,
     delta_on_move: impl Fn(&QubitMap, Move) -> f64,
     explore_routing_orders: bool,
+    duration_fn: &impl Fn(&Gate) -> usize,
+    map_effect_fn: &impl Fn(&Gate, &G) -> HashMap<Qubit, PatchState>,
 ) -> CompilerResult<G> {
     let crit_table = &build_criticality_table(c);
     let mut map = match mapping_heuristic {
@@ -575,6 +608,8 @@ pub fn solve_with_cached_heuristic<
                 explore_routing_orders,
                 crit_table,
                 0,
+                duration_fn,
+                map_effect_fn,
             );
             map = res.steps.last().unwrap().map.clone();
         }
@@ -590,6 +625,8 @@ pub fn solve_with_cached_heuristic<
         explore_routing_orders,
         crit_table,
         0,
+        duration_fn,
+        map_effect_fn,
     );
 }
 
@@ -606,6 +643,8 @@ pub fn solve_parallel<
     step_cost: fn(&Step<G>, &A) -> f64,
     mapping_heuristic: Option<fn(&A, &Circuit, &QubitMap) -> f64>,
     explore_routing_orders: bool,
+    duration_fn: &(impl Fn(&Gate) -> usize + Sync + Send),
+    map_effect_fn: &(impl Fn(&Gate, &G) -> HashMap<Qubit, PatchState> + Sync + Send),
 ) -> CompilerResult<G> {
     (0..CONFIG.parallel_searches)
         .into_par_iter()
@@ -618,6 +657,8 @@ pub fn solve_parallel<
                 step_cost,
                 mapping_heuristic,
                 explore_routing_orders,
+                duration_fn,
+                map_effect_fn,
             )
         })
         .min_by(|a, b| {
@@ -642,6 +683,8 @@ pub fn sabre_solve_parallel<
     step_cost: fn(&Step<G>, &A) -> f64,
     mapping_heuristic: Option<fn(&A, &Circuit, &QubitMap) -> f64>,
     explore_routing_orders: bool,
+    duration_fn: &(impl Fn(&Gate) -> usize + Sync + Send),
+    map_effect_fn: &(impl Fn(&Gate, &G) -> HashMap<Qubit, PatchState> + Sync + Send),
 ) -> CompilerResult<G> {
     (0..CONFIG.parallel_searches)
         .into_par_iter()
@@ -654,6 +697,8 @@ pub fn sabre_solve_parallel<
                 step_cost,
                 mapping_heuristic,
                 explore_routing_orders,
+                duration_fn,
+                map_effect_fn,
             )
         })
         .min_by(|a, b| {
@@ -680,6 +725,8 @@ pub fn solve_joint_optimize<
     mapping_heuristic: Option<fn(&A, &Circuit, &QubitMap) -> f64>,
     explore_routing_orders: bool,
     id: usize,
+    duration_fn: &impl Fn(&Gate) -> usize,
+    map_effect_fn: &impl Fn(&Gate, &G) -> HashMap<Qubit, PatchState>,
 ) -> CompilerResult<G> {
     let start = Instant::now();
     // register SIGINT/SIGTERM handler
@@ -713,6 +760,8 @@ pub fn solve_joint_optimize<
         explore_routing_orders,
         crit_table,
         id,
+        duration_fn,
+        map_effect_fn,
     );
     let mut best_cost = best_res.cost;
     let mut current_map = start_map;
@@ -755,6 +804,8 @@ pub fn solve_joint_optimize<
             explore_routing_orders,
             crit_table,
             id,
+            duration_fn,
+            map_effect_fn,
         );
         let next_cost = next_res.cost;
 
@@ -804,6 +855,8 @@ pub fn solve_joint_optimize_parallel<
     step_cost: fn(&Step<G>, &A) -> f64,
     mapping_heuristic: Option<fn(&A, &Circuit, &QubitMap) -> f64>,
     explore_routing_orders: bool,
+    duration_fn: &(impl Fn(&Gate) -> usize + Sync + Send),
+    map_effect_fn: &(impl Fn(&Gate, &G) -> HashMap<Qubit, PatchState> + Sync + Send),
 ) -> CompilerResult<G> {
     (0..CONFIG.parallel_searches)
         .into_par_iter()
@@ -818,6 +871,8 @@ pub fn solve_joint_optimize_parallel<
                 mapping_heuristic,
                 explore_routing_orders,
                 id,
+                duration_fn,
+                map_effect_fn,
             )
         })
         .min_by(|a, b| {

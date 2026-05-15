@@ -344,16 +344,51 @@ pub trait GateDef<A: Architecture, I: GateImplementation> {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Step<T: GateImplementation> {
+    pub time: usize,
     pub map: QubitMap,
     pub implemented_gates: HashSet<ImplementedGate<T>>,
+    #[serde(serialize_with = "serialize_in_progress")]
+    pub in_progress: HashMap<ImplementedGate<T>, usize>, // gate → finish_at (absolute elapsed time)
+}
+
+fn serialize_in_progress<T, S>(
+    map: &HashMap<ImplementedGate<T>, usize>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    T: GateImplementation,
+    S: serde::Serializer,
+{
+    use serde::ser::SerializeSeq;
+    let mut seq = serializer.serialize_seq(Some(map.len()))?;
+    for (k, v) in map {
+        seq.serialize_element(&(k, v))?;
+    }
+    seq.end()
 }
 
 impl<G: GateImplementation> Step<G> {
+    pub fn apply_completions(
+        &mut self,
+        map_effect_fn: &impl Fn(&Gate, &G) -> HashMap<Qubit, PatchState>,
+    ) {
+        let done: Vec<ImplementedGate<G>> = self.in_progress.iter()
+            .filter(|(_, &finish)| finish <= self.time)
+            .map(|(ig, _)| ig.clone())
+            .collect();
+        for ig in done {
+            self.in_progress.remove(&ig);
+            self.map.extend(map_effect_fn(&ig.gate, &ig.implementation));
+        }
+    }
+
     pub fn max_step<A: Architecture, I: IntoIterator<Item = G>>(
         &mut self,
         executable: &Vec<Gate>,
         arch: &A,
         implement_gate: &impl Fn(&Step<G>, &A, &Gate) -> I,
+        duration_fn: &impl Fn(&Gate) -> usize,
+        map_effect_fn: &impl Fn(&Gate, &G) -> HashMap<Qubit, PatchState>,
     ) {
         assert!(self.implemented_gates.is_empty());
         for gate in executable {
@@ -361,10 +396,13 @@ impl<G: GateImplementation> Step<G> {
             match implementation {
                 None => continue,
                 Some(implementation) => {
-                    self.implemented_gates.insert(ImplementedGate {
+                    let finish_at = self.time + duration_fn(gate);
+                    let ig = ImplementedGate {
                         gate: gate.clone(),
                         implementation,
-                    });
+                    };
+                    self.in_progress.insert(ig.clone(), finish_at);
+                    self.implemented_gates.insert(ig);
                 }
             }
         }
@@ -379,6 +417,8 @@ impl<G: GateImplementation> Step<G> {
         routing_search_initial_temp: f64,
         routing_search_term_temp: f64,
         routing_search_cool_rate: f64,
+        duration_fn: &impl Fn(&Gate) -> usize,
+        map_effect_fn: &impl Fn(&Gate, &G) -> HashMap<Qubit, PatchState>,
     ) {
         assert!(self.implemented_gates.is_empty());
         let mut best_total_criticality = 0;
@@ -386,10 +426,12 @@ impl<G: GateImplementation> Step<G> {
         if executable.len() < CONFIG.exhaustive_search_threshold {
             for order in orders {
                 let mut step = Step {
+                    time: self.time,
                     map: self.map.clone(),
                     implemented_gates: HashSet::new(),
+                    in_progress: self.in_progress.clone(),
                 };
-                step.max_step(&order, arch, &implement_gate);
+                step.max_step(&order, arch, &implement_gate, duration_fn, map_effect_fn);
                 let candidate_total_criticality: usize =
                     step.gates().into_iter().map(|x| crit_table[&x.id]).sum();
 
@@ -404,10 +446,12 @@ impl<G: GateImplementation> Step<G> {
         } else {
             let cost_function = |order: &Vec<Gate>| {
                 let mut step = Step {
+                    time: self.time,
                     map: self.map.clone(),
                     implemented_gates: HashSet::new(),
+                    in_progress: self.in_progress.clone(),
                 };
-                step.max_step(&order, arch, &implement_gate);
+                step.max_step(&order, arch, &implement_gate, duration_fn, map_effect_fn);
                 return step
                     .gates()
                     .into_iter()
@@ -424,10 +468,12 @@ impl<G: GateImplementation> Step<G> {
                 cost_function,
             );
             let mut step = Step {
+                time: self.time,
                 map: self.map.clone(),
                 implemented_gates: HashSet::new(),
+                in_progress: self.in_progress.clone(),
             };
-            step.max_step(&best_order, arch, &implement_gate);
+            step.max_step(&best_order, arch, &implement_gate, duration_fn, map_effect_fn);
             *self = step;
         }
     }
@@ -437,6 +483,8 @@ impl<G: GateImplementation> Step<G> {
         executable: &Vec<Gate>,
         arch: &A,
         implement_gate: impl Fn(&Step<G>, &A, &Gate) -> I,
+        duration_fn: &impl Fn(&Gate) -> usize,
+        map_effect_fn: &impl Fn(&Gate, &G) -> HashMap<Qubit, PatchState>,
     ) {
         assert!(self.implemented_gates.is_empty());
         let orders = executable.iter().cloned().permutations(executable.len());
@@ -447,10 +495,13 @@ impl<G: GateImplementation> Step<G> {
                     let seen = seen.insert(implementation.clone());
                     assert!(seen);
                     if !self.gates().contains(&gate) {
-                        self.implemented_gates.insert(ImplementedGate {
+                        let finish_at = self.time + duration_fn(&gate);
+                        let ig = ImplementedGate {
                             gate: gate.clone(),
                             implementation,
-                        });
+                        };
+                        self.in_progress.insert(ig.clone(), finish_at);
+                        self.implemented_gates.insert(ig);
                     }
                 }
             }
@@ -567,7 +618,7 @@ mod tests {
     }
 
     fn empty_step() -> Step<MockImpl> {
-        Step { map: HashMap::new(), implemented_gates: HashSet::new() }
+        Step { time: 0, map: HashMap::new(), implemented_gates: HashSet::new(), in_progress: HashMap::new() }
     }
 
     // ── Bell pair hardware math (Sinclair et al. numbers) ────────────────────
@@ -630,7 +681,7 @@ mod tests {
             Some(MockImpl { remote: true })
         };
 
-        step.max_step(&gates, &arch, &budgeted);
+        step.max_step(&gates, &arch, &budgeted, &|_| 1, &|_, _| HashMap::new());
         assert_eq!(step.implemented_gates.len(), 0,
             "Expected all remote gates deferred with budget=0, but {} were implemented",
             step.implemented_gates.len());
@@ -653,7 +704,7 @@ mod tests {
             Some(MockImpl { remote: true })
         };
 
-        step.max_step(&gates, &arch, &budgeted);
+        step.max_step(&gates, &arch, &budgeted, &|_| 1, &|_, _| HashMap::new());
         assert_eq!(step.implemented_gates.len(), 3,
             "Expected all 3 remote gates with budget=40, got {}",
             step.implemented_gates.len());
@@ -676,7 +727,7 @@ mod tests {
             Some(MockImpl { remote: true })
         };
 
-        step.max_step(&gates, &arch, &budgeted);
+        step.max_step(&gates, &arch, &budgeted, &|_| 1, &|_, _| HashMap::new());
         assert_eq!(step.implemented_gates.len(), 1,
             "Expected exactly 1 remote gate with budget=1, got {}",
             step.implemented_gates.len());
@@ -694,7 +745,7 @@ mod tests {
             Some(MockImpl { remote: false })
         };
 
-        step.max_step(&gates, &arch, &local_realize);
+        step.max_step(&gates, &arch, &local_realize, &|_| 1, &|_, _| HashMap::new());
         // All 3 local gates should be scheduled regardless of Bell pair budget
         assert_eq!(step.implemented_gates.len(), 3,
             "Local gates should not be limited by Bell pair budget");

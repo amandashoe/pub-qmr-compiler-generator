@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use solver::structures::*;
 
@@ -74,8 +74,10 @@ fn check_realizations(
     errors: &mut Vec<CheckError>,
 ) {
     let empty_step = ScirStep {
+        time: step.time,
         map: step.map.clone(),
         implemented_gates: HashSet::new(),
+        in_progress: HashMap::new(),
     };
 
     for ig in &step.implemented_gates {
@@ -120,8 +122,10 @@ fn check_map_transition<T>(
     // unchanged after the transition step.
     let after_transition_map = {
         let intermediate_step = ScirStep {
+            time: step.time,
             map: expected_map,
             implemented_gates: step.implemented_gates.clone(),
+            in_progress: step.in_progress.clone(),
         };
         let candidates = transitions_fn(&intermediate_step);
         let matched: Option<&T> = transition_repr
@@ -163,6 +167,8 @@ mod tests {
         let arch = compact_layout(circ.qubits.len());
         let result = scir_solve(&circ, &arch);
         let registry = default_registry();
+
+        serde_json::to_writer(std::io::stdout(), &result).unwrap();
 
         match check_result(&result, &arch, &registry, &scir_transitions) {
             Ok(()) => {}
