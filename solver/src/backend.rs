@@ -22,7 +22,7 @@ fn random_map<T: Architecture>(c: &Circuit, arch: &T) -> QubitMap {
     let locations = arch.locations();
     let v = locations.choose_multiple(&mut rng, c.qubits.len());
     for (q, l) in c.qubits.iter().zip(v) {
-        map.insert(*q, *l);
+        map.insert(*q, PatchState::default_alg(*l));
     }
     return map;
 }
@@ -33,11 +33,16 @@ fn isomorphism_map<T: Architecture>(c: &Circuit, arch: &T) -> Option<QubitMap> {
     if arch.locations().len() < arch.graph().0.node_count() {
         graph = reduced_graph(arch)
     }
+    let alg_locs: HashSet<Location> = arch.locations().into_iter().collect();
     let isom = vf2::subgraph_isomorphisms(&interact_graph, &graph).first();
     isom.map(|v| {
         v.iter()
             .enumerate()
-            .map(|(q, i)| (interact_graph[NodeIndex::new(q)], graph[NodeIndex::new(*i)]))
+            .map(|(q, i)| {
+                let loc = graph[NodeIndex::new(*i)];
+                let patch_type = if alg_locs.contains(&loc) { PatchType::Algorithm } else { PatchType::Ancilla };
+                (interact_graph[NodeIndex::new(q)], PatchState { location: loc, patch_type, top_bottom: BoundaryType::X })
+            })
             .collect()
     })
 }
@@ -65,14 +70,15 @@ fn randomly_extend_partial_map<T: Architecture>(c: &Circuit, arch: &T, map: &Qub
     let mut extended = map.clone();
     let mut rng = &mut rand::rng();
     let unmapped_qubits: Vec<_> = c.qubits.iter().filter(|q| !map.contains_key(q)).collect();
+    let occupied: HashSet<Location> = map.values().map(|ps| ps.location).collect();
     let available_locations: Vec<_> = arch
         .locations()
         .into_iter()
-        .filter(|v| !map.values().contains(v))
+        .filter(|l| !occupied.contains(l))
         .collect();
     let chosen_locations = available_locations.choose_multiple(&mut rng, c.qubits.len());
     for (q, l) in unmapped_qubits.iter().zip(chosen_locations) {
-        extended.insert(**q, *l);
+        extended.insert(**q, PatchState::default_alg(*l));
     }
     return extended;
 }
@@ -124,24 +130,25 @@ fn random_neighbor<T: Architecture>(map: &QubitMap, arch: &T) -> QubitMap {
             if q1 == q2 {
                 continue;
             }
+            // Swap only the location field; patch type and boundary stay with the qubit.
             let swap_keys = |m: &QubitMap| {
                 let mut new_map = m.clone();
-                let loc1 = m.get(q1).unwrap();
-                let loc2 = m.get(q2).unwrap();
-                new_map.insert(*q1, *loc2);
-                new_map.insert(*q2, *loc1);
+                let loc1 = m[q1].location;
+                let loc2 = m[q2].location;
+                new_map.get_mut(q1).unwrap().location = loc2;
+                new_map.get_mut(q2).unwrap().location = loc1;
                 return new_map;
             };
             moves.push(Box::new(swap_keys));
         }
     }
+    let occupied: HashSet<Location> = map.values().map(|ps| ps.location).collect();
     for q in map.keys() {
         for l in arch.locations() {
-            if !map.values().any(|x| *x == l) {
-                let l = l.clone();
+            if !occupied.contains(&l) {
                 let into_open = move |m: &QubitMap| {
                     let mut new_map = m.clone();
-                    new_map.insert(*q, l);
+                    new_map.get_mut(q).unwrap().location = l;
                     return new_map;
                 };
                 moves.push(Box::new(into_open));
@@ -435,7 +442,7 @@ pub fn sabre_solve<
     let mut map = match mapping_heuristic {
         Some(heuristic) => {
             let map_h = |m: &QubitMap| heuristic(arch, c, m);
-            let isom_map: Option<HashMap<Qubit, Location>> =
+            let isom_map: Option<QubitMap> =
                 incremental_isomorphism_map_with_timeout(
                     c,
                     arch,
@@ -519,7 +526,7 @@ pub fn solve_with_cached_heuristic<
     let mut map = match mapping_heuristic {
         Some(heuristic) => {
             let map_h = |m: &QubitMap| heuristic(arch, c, m);
-            let isom_map: Option<HashMap<Qubit, Location>> =
+            let isom_map: Option<QubitMap> =
                 incremental_isomorphism_map_with_timeout(
                     c,
                     arch,
@@ -680,7 +687,7 @@ pub fn solve_joint_optimize<
     flag::register(SIGINT, Arc::clone(&terminate)).expect("Failed to register SIGINT handler");
     flag::register(SIGTERM, Arc::clone(&terminate)).expect("Failed to register SIGTERM handler");
 
-    let isom_map: Option<HashMap<Qubit, Location>> = incremental_isomorphism_map_with_timeout(
+    let isom_map: Option<QubitMap> = incremental_isomorphism_map_with_timeout(
         c,
         arch,
         Duration::from_secs(CONFIG.isom_search_timeout),

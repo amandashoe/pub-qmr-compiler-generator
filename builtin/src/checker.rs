@@ -15,8 +15,8 @@ pub enum CheckError {
     MapMismatch {
         step_idx: usize,
         qubit: Qubit,
-        expected: Location,
-        found: Location,
+        expected: PatchState,
+        found: Option<PatchState>,
     },
 }
 
@@ -137,21 +137,15 @@ fn check_map_transition<T>(
     };
 
     // Compare expected vs recorded.
-    for (qubit, &expected_loc) in &after_transition_map {
-        let found_loc = next_step.map.get(qubit).copied();
-        match found_loc {
-            Some(loc) if loc == expected_loc => {}
-            Some(loc) => errors.push(CheckError::MapMismatch {
+    for (qubit, expected_ps) in &after_transition_map {
+        let found = next_step.map.get(qubit).cloned();
+        match &found {
+            Some(ps) if ps == expected_ps => {}
+            _ => errors.push(CheckError::MapMismatch {
                 step_idx: next_step_idx,
                 qubit: *qubit,
-                expected: expected_loc,
-                found: loc,
-            }),
-            None => errors.push(CheckError::MapMismatch {
-                step_idx: next_step_idx,
-                qubit: *qubit,
-                expected: expected_loc,
-                found: Location::new(usize::MAX),
+                expected: expected_ps.clone(),
+                found,
             }),
         }
     }

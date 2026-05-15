@@ -110,7 +110,46 @@ impl Div<usize> for Location {
     }
 }
 
-pub type QubitMap = HashMap<Qubit, Location>;
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+pub enum BoundaryType {
+    X,
+    Z,
+}
+
+impl BoundaryType {
+    pub fn opposite(&self) -> Self {
+        match self {
+            BoundaryType::X => BoundaryType::Z,
+            BoundaryType::Z => BoundaryType::X,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+pub enum PatchType {
+    Algorithm,
+    Ancilla,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+pub struct PatchState {
+    pub location: Location,
+    pub patch_type: PatchType,
+    /// Top and bottom boundary type; left/right are always the opposite.
+    pub top_bottom: BoundaryType,
+}
+
+impl PatchState {
+    pub fn left_right(&self) -> BoundaryType {
+        self.top_bottom.opposite()
+    }
+
+    pub fn default_alg(location: Location) -> Self {
+        PatchState { location, patch_type: PatchType::Algorithm, top_bottom: BoundaryType::X }
+    }
+}
+
+pub type QubitMap = HashMap<Qubit, PatchState>;
 
 impl Location {
     pub fn new(i: usize) -> Self {
@@ -296,9 +335,9 @@ pub trait GateDef<A: Architecture, I: GateImplementation> {
         gate: &Gate,
     ) -> Box<dyn Iterator<Item = I>>;
 
-    /// Returns the qubit-to-location entries that change once this gate completes.
+    /// Returns the patch state entries that change once this gate completes.
     /// The caller merges these into the existing map. Default: no change.
-    fn map_effect(&self, _gate: &Gate, _implementation: &I) -> HashMap<Qubit, Location> {
+    fn map_effect(&self, _gate: &Gate, _implementation: &I) -> HashMap<Qubit, PatchState> {
         HashMap::new()
     }
 }

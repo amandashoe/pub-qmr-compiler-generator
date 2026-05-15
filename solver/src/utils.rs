@@ -327,17 +327,13 @@ pub fn horizontal_neighbors(loc: Location, width: usize) -> Vec<Location> {
     return neighbors;
 }
 
-pub fn swap_keys(
-    map: &HashMap<Qubit, Location>,
-    loc1: Location,
-    loc2: Location,
-) -> HashMap<Qubit, Location> {
+pub fn swap_keys(map: &QubitMap, loc1: Location, loc2: Location) -> QubitMap {
     let mut new_map = map.clone();
-    for (qubit, loc) in map {
-        if loc == &loc1 {
-            new_map.insert(*qubit, loc2);
-        } else if loc == &loc2 {
-            new_map.insert(*qubit, loc1);
+    for (qubit, ps) in map {
+        if ps.location == loc1 {
+            new_map.get_mut(qubit).unwrap().location = loc2;
+        } else if ps.location == loc2 {
+            new_map.get_mut(qubit).unwrap().location = loc1;
         }
     }
     return new_map;
@@ -725,9 +721,10 @@ fn random_move<A: Architecture>(map: &QubitMap, arch: &A) -> Move {
             moves.push(Move::Swap(*q1, *q2));
         }
     }
+    let occupied: std::collections::HashSet<Location> = map.values().map(|ps| ps.location).collect();
     for q in map.keys() {
         for l in arch.locations() {
-            if !map.values().any(|x| *x == l) {
+            if !occupied.contains(&l) {
                 moves.push(Move::IntoOpen(*q, l));
             }
         }
@@ -754,18 +751,18 @@ pub fn fast_mapping_simulated_anneal<A: Architecture>(
     let mut best_to_curr = 0.0;
     while temp > term_temp {
         let next_move = random_move(&current, arch);
-        let next: HashMap<Qubit, Location> = match next_move {
+        let next: QubitMap = match next_move {
             Move::Swap(q1, q2) => {
                 let mut new_map = current.clone();
-                let loc1 = current.get(&q1).unwrap();
-                let loc2 = current.get(&q2).unwrap();
-                new_map.insert(q1, *loc2);
-                new_map.insert(q2, *loc1);
+                let loc1 = current[&q1].location;
+                let loc2 = current[&q2].location;
+                new_map.get_mut(&q1).unwrap().location = loc2;
+                new_map.get_mut(&q2).unwrap().location = loc1;
                 new_map
             }
             Move::IntoOpen(qubit, location) => {
                 let mut new_map = current.clone();
-                new_map.insert(qubit, location);
+                new_map.get_mut(&qubit).unwrap().location = location;
                 new_map
             }
         };

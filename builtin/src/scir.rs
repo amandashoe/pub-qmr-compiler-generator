@@ -176,7 +176,7 @@ fn blocked_locations(step: &ScirStep, arch: &ScirArchitecture) -> Vec<Location> 
         .iter()
         .flat_map(|x| x.implementation.ancillae.clone())
         .collect();
-    let mapped: Vec<_> = step.map.values().cloned().collect();
+    let mapped: Vec<_> = step.map.values().map(|ps| ps.location).collect();
     mapped
         .into_iter()
         .chain(arch.magic_state_qubits.iter().cloned())
@@ -197,7 +197,7 @@ impl GateDef<ScirArchitecture, ScirGateImplementation> for CxGateDef {
         gate: &Gate,
     ) -> Box<dyn Iterator<Item = ScirGateImplementation>> {
         let blocked = blocked_locations(step, arch);
-        let (cpos, tpos) = (step.map[&gate.qubits[0]], step.map[&gate.qubits[1]]);
+        let (cpos, tpos) = (step.map[&gate.qubits[0]].location, step.map[&gate.qubits[1]].location);
         let starts = vertical_neighbors(cpos, arch.width, arch.height);
         let ends = horizontal_neighbors(tpos, arch.width);
         Box::new(all_paths(arch, starts, ends, blocked).map(|p| ScirGateImplementation { ancillae: p }))
@@ -219,7 +219,7 @@ impl GateDef<ScirArchitecture, ScirGateImplementation> for TGateDef {
         gate: &Gate,
     ) -> Box<dyn Iterator<Item = ScirGateImplementation>> {
         let blocked = blocked_locations(step, arch);
-        let pos = step.map[&gate.qubits[0]];
+        let pos = step.map[&gate.qubits[0]].location;
         let starts = vertical_neighbors(pos, arch.width, arch.height);
         let ends = arch
             .magic_state_qubits
@@ -307,12 +307,12 @@ fn mapping_heuristic(arch: &ScirArchitecture, circ: &Circuit, map: &QubitMap) ->
         match &gate.operation {
             Operation::CX => {
                 let (ctrl_x, ctrl_y) = (
-                    map[&gate.qubits[0]].get_index() % arch.width,
-                    (map[&gate.qubits[0]].get_index() / arch.width),
+                    map[&gate.qubits[0]].location.get_index() % arch.width,
+                    map[&gate.qubits[0]].location.get_index() / arch.width,
                 );
                 let (tar_x, tar_y) = (
-                    map[&gate.qubits[0]].get_index() % arch.width,
-                    (map[&gate.qubits[0]].get_index() / arch.width),
+                    map[&gate.qubits[1]].location.get_index() % arch.width,
+                    map[&gate.qubits[1]].location.get_index() / arch.width,
                 );
                 let x_range = if ctrl_x < tar_x {
                     (ctrl_x, tar_x)
@@ -331,8 +331,8 @@ fn mapping_heuristic(arch: &ScirArchitecture, circ: &Circuit, map: &QubitMap) ->
             }
             Operation::T => {
                 let (qubit_x, qubit_y) = (
-                    map[&gate.qubits[0]].get_index() % arch.width,
-                    (map[&gate.qubits[0]].get_index() / arch.width),
+                    map[&gate.qubits[0]].location.get_index() % arch.width,
+                    map[&gate.qubits[0]].location.get_index() / arch.width,
                 );
                 let magic_states_2d = arch
                     .magic_state_qubits
