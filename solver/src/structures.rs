@@ -284,6 +284,25 @@ pub fn circuit_from_gates(gates: &[Gate]) -> Circuit {
 
 pub trait GateImplementation: Clone + Serialize + Hash + Eq + Debug {}
 
+pub trait GateDef<A: Architecture, I: GateImplementation> {
+    /// Number of compiler time-steps this gate occupies.
+    fn duration(&self) -> usize;
+
+    /// Valid physical realizations of this gate given the current step and architecture.
+    fn realizations(
+        &self,
+        step: &Step<I>,
+        arch: &A,
+        gate: &Gate,
+    ) -> Box<dyn Iterator<Item = I>>;
+
+    /// Returns the qubit-to-location entries that change once this gate completes.
+    /// The caller merges these into the existing map. Default: no change.
+    fn map_effect(&self, _gate: &Gate, _implementation: &I) -> HashMap<Qubit, Location> {
+        HashMap::new()
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Step<T: GateImplementation> {
     pub map: QubitMap,
