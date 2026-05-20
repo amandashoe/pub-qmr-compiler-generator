@@ -30,6 +30,9 @@ impl Qubit {
     pub fn get_index(&self) -> usize {
         self.0 as usize
     }
+    pub fn get_anc_index(&self) -> usize {
+        -(self.0 + 1) as usize
+    }
     pub fn is_ancilla(&self) -> bool {
         self.0 < 0
     }
@@ -363,6 +366,23 @@ pub trait GateDef<A: Architecture, I: GateImplementation> {
         _map: &QubitMap,
     ) -> HashMap<Qubit, PatchState> {
         HashMap::new()
+    }
+
+    /// Valid (gate, implementation) pairs that this gate type can contribute as transitions
+    /// from the current step. Used for gates that are not pre-specified in the circuit
+    /// (e.g. MOVE), where the gate itself is derived from the current state.
+    /// Default: no transition gates.
+    fn transition_gates(
+        &self,
+        _step: &Step<I>,
+        _arch: &A,
+        _free_ancilla: &HashSet<Location>,
+        _blocked: &[Location],
+    ) -> Box<dyn Iterator<Item = ImplementedGate<I>>>
+    where
+        I: 'static,
+    {
+        Box::new(std::iter::empty())
     }
 }
 

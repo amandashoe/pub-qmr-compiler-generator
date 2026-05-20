@@ -173,8 +173,8 @@ impl Transition<ScirGateImplementation, ScirArchitecture> for ScirTransition {
             None => "id".to_string(),
             Some(ig) => {
                 let q = ig.gate.qubits[0].get_index();
-                let t = ig.implementation.ancillae.last().unwrap().get_index();
-                format!("move_q{}_to_{}", q, t)
+                let anc = ig.gate.qubits[1].get_anc_index();
+                format!("move_q{}_to_a{}", q, anc)
             }
         }
     }
@@ -189,58 +189,10 @@ impl Transition<ScirGateImplementation, ScirArchitecture> for ScirTransition {
 
 pub fn scir_transitions(step: &ScirStep, arch: &ScirArchitecture) -> Vec<ScirTransition> {
     let registry = default_registry();
-    let move_duration = registry.get_def(&GateType::Move).map(|d| d.duration()).unwrap();
+    let free_ancilla = free_ancilla_locations(step, arch);
+    let blocked = blocked_locations(step, arch);
     let mut transitions = vec![ScirTransition { gate: None, duration: 0 }];
-
-    let in_progress_qubits: HashSet<Qubit> = step.in_progress.keys()
-        .flat_map(|ig| ig.gate.qubits.iter().cloned())
-        .collect();
-    let in_progress_ancillae: HashSet<Location> = step.in_progress.keys()
-        .flat_map(|ig| ig.implementation.ancillae.iter().cloned())
-        .collect();
-    let alg_locs: HashSet<Location> = step.map.values()
-        .filter(|ps| ps.patch_type == PatchType::Algorithm)
-        .map(|ps| ps.location)
-        .collect();
-    let magic_locs: HashSet<Location> = arch.magic_state_qubits.iter().cloned().collect();
-
-    let (graph, index_map) = arch.graph();
-    let loc_index: HashMap<NodeIndex, Location> =
-        index_map.iter().map(|(l, i)| (*i, *l)).collect();
-
-    let is_free_ancilla = |loc: Location| {
-        !alg_locs.contains(&loc)
-            && !magic_locs.contains(&loc)
-            && !in_progress_ancillae.contains(&loc)
-    };
-
-    let mut rng = rand::thread_rng();
-
-    for (qubit, ps) in &step.map {
-        if qubit.is_ancilla() || in_progress_qubits.contains(qubit) {
-            continue;
-        }
-        let source_loc = ps.location;
-        let source_idx = index_map[&source_loc];
-        for neighbor_idx in graph.neighbors(source_idx) {
-            let neighbor_loc = loc_index[&neighbor_idx];
-            if is_free_ancilla(neighbor_loc) {
-                let anc_qubit = Qubit::new_ancilla(neighbor_loc);
-                let ig = ImplementedGate {
-                    gate: Gate {
-                        operation: Operation::Move,
-                        qubits: vec![*qubit, anc_qubit],
-                        id: rng.gen(), // TODO: in theory could have duplicates
-                    },
-                    // ancillae[0] = source (algorithm qubit's current location)
-                    // ancillae[1] = target (the adjacent ancilla location)
-                    implementation: ScirGateImplementation { ancillae: vec![source_loc, neighbor_loc] },
-                };
-                transitions.push(ScirTransition { gate: Some(ig), duration: move_duration });
-            }
-        }
-    }
-
+    transitions.extend(registry.transition_gates(step, arch, &free_ancilla, &blocked));
     transitions
 }
 
@@ -250,24 +202,37 @@ fn scir_step_cost(_step: &ScirStep, _arch: &ScirArchitecture) -> f64 {
 
 // ── Gate definitions ──────────────────────────────────────────────────────────
 
-fn blocked_locations(step: &ScirStep, arch: &ScirArchitecture) -> Vec<Location> {
-    use std::collections::HashSet;
-    let paths: Vec<Location> = step
-        .in_progress
-        .keys()
-        .flat_map(|x| x.implementation.ancillae.clone())
+fn free_ancilla_locations(step: &ScirStep, arch: &ScirArchitecture) -> HashSet<Location> {
+    let in_progress_locs: HashSet<Location> = step.in_progress.keys()
+        .flat_map(|ig| {
+            ig.implementation.ancillae.iter().cloned()
+                .chain(ig.gate.qubits.iter().filter_map(|q| step.map.get(q)).map(|ps| ps.location))
+        })
         .collect();
-    // Only algorithm-qubit locations block routing paths; ancilla patches are free space.
-    let alg_mapped: Vec<_> = step.map.values()
-        .filter(|ps| ps.patch_type == PatchType::Algorithm)
+
+    step.map.values()
+        .filter(|ps| ps.patch_type == PatchType::Ancilla
+            && !in_progress_locs.contains(&ps.location))
         .map(|ps| ps.location)
-        .collect();
-    let mut seen = HashSet::new();
-    alg_mapped
-        .into_iter()
+        .collect()
+}
+
+fn blocked_locations(step: &ScirStep, arch: &ScirArchitecture) -> Vec<Location> {
+    let free_ancilla = free_ancilla_locations(step, arch);
+    let blocked: HashSet<Location> = step.map.values()
+        .map(|ps| ps.location)
         .chain(arch.magic_state_qubits.iter().cloned())
-        .chain(paths)
-        .filter(|loc| seen.insert(*loc))
+        .filter(|loc| !free_ancilla.contains(loc))
+        .collect();
+    blocked.into_iter().collect()
+}
+
+fn free_ancilla_neighbors(loc: Location, arch: &ScirArchitecture, free_ancilla: &HashSet<Location>) -> Vec<Location> {
+    let (graph, index_map) = arch.graph();
+    let loc_index: HashMap<NodeIndex, Location> = index_map.iter().map(|(l, i)| (*i, *l)).collect();
+    graph.neighbors(index_map[&loc])
+        .map(|idx| loc_index[&idx])
+        .filter(|l| free_ancilla.contains(l))
         .collect()
 }
 
@@ -335,22 +300,57 @@ impl GateDef<ScirArchitecture, ScirGateImplementation> for MoveGateDef {
     fn map_effect(
         &self,
         gate: &Gate,
-        implementation: &ScirGateImplementation,
+        _implementation: &ScirGateImplementation,
         map: &QubitMap,
     ) -> HashMap<Qubit, PatchState> {
         let alg_qubit = gate.qubits[0];
         let anc_qubit = gate.qubits[1];
-        // ancillae[0] = source location; ancillae[1] = target location
-        let source_loc = implementation.ancillae[0];
-        let target_loc = implementation.ancillae[1];
         let mut result = HashMap::new();
-        if let Some(alg_ps) = map.get(&alg_qubit) {
+        if let (Some(alg_ps), Some(anc_ps)) = (map.get(&alg_qubit), map.get(&anc_qubit)) {
+            let source_loc = alg_ps.location;
+            let target_loc = anc_ps.location;
             result.insert(alg_qubit, PatchState { location: target_loc, ..alg_ps.clone() });
-        }
-        if let Some(anc_ps) = map.get(&anc_qubit) {
             result.insert(anc_qubit, PatchState { location: source_loc, ..anc_ps.clone() });
         }
         result
+    }
+
+    fn transition_gates(
+        &self,
+        step: &ScirStep,
+        arch: &ScirArchitecture,
+        free_ancilla: &HashSet<Location>,
+        blocked: &[Location],
+    ) -> Box<dyn Iterator<Item = ImplementedGate<ScirGateImplementation>>> {
+        let in_progress_qubits: HashSet<Qubit> = step.in_progress.keys()
+            .flat_map(|ig| ig.gate.qubits.iter().cloned())
+            .collect();
+
+        let free_ancilla_vec: Vec<Location> = free_ancilla.iter().cloned().collect();
+        let mut gates = Vec::new();
+        let mut rng = rand::thread_rng();
+        for (qubit, ps) in &step.map {
+            if qubit.is_ancilla() || in_progress_qubits.contains(qubit) {
+                continue;
+            }
+            let starts = free_ancilla_neighbors(ps.location, arch, free_ancilla);
+
+            for path in all_paths(arch, starts, free_ancilla_vec.clone(), blocked.to_vec()) {
+                let target_loc = *path.last().unwrap();
+                let anc_qubit = Qubit::new_ancilla(target_loc);
+                gates.push(ImplementedGate {
+                    gate: Gate {
+                        operation: Operation::Move,
+                        qubits: vec![*qubit, anc_qubit],
+                        id: rng.gen(),
+                    },
+                    implementation: ScirGateImplementation {
+                        ancillae: { let mut p = path; p.pop(); p },
+                    },
+                });
+            }
+        }
+        Box::new(gates.into_iter())
     }
 }
 
@@ -399,6 +399,18 @@ impl GateDefRegistry {
     /// Returns a closure suitable for passing as `duration_fn` to solve functions.
     pub fn duration_fn(&self) -> impl Fn(&Gate) -> usize + '_ {
         |gate| self.duration(gate)
+    }
+
+    /// Returns all valid transitions from the current step across all registered defs.
+    pub fn transition_gates(&self, step: &ScirStep, arch: &ScirArchitecture, free_ancilla: &HashSet<Location>, blocked: &[Location]) -> Vec<ScirTransition> {
+        self.defs.iter()
+            .flat_map(|(_, def)| {
+                let duration = def.duration();
+                def.transition_gates(step, arch, free_ancilla, blocked)
+                    .map(move |ig| ScirTransition { gate: Some(ig), duration })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
     }
 
     /// Returns a closure suitable for passing as `map_effect_fn` to solve functions.

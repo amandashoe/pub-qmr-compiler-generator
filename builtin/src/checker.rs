@@ -10,6 +10,8 @@ type ScirStep = Step<ScirGateImplementation>;
 pub enum CheckError {
     /// The recorded implementation is not in the realization set for this gate.
     InvalidRealization { step_idx: usize, gate_id: usize },
+    /// The recorded transition repr does not match any candidate transition from this step.
+    InvalidTransition { step_idx: usize, repr: String },
     /// The map in `step_idx` does not match the expected map derived from the
     /// previous step's gate effects and transition.
     MapMismatch {
@@ -129,7 +131,15 @@ fn check_map_transition<T>(
             .and_then(|repr| candidates.iter().find(|t| t.repr() == repr));
         match matched {
             Some(t) => t.apply(&pre_transition),
-            None => pre_transition,
+            None => {
+                if let Some(repr) = transition_repr {
+                    errors.push(CheckError::InvalidTransition {
+                        step_idx: next_step_idx,
+                        repr: repr.to_string(),
+                    });
+                }
+                pre_transition
+            }
         }
     };
 
