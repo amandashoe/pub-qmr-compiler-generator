@@ -187,4 +187,28 @@ mod tests {
             Err(errors) => panic!("checker found {} error(s): {:?}", errors.len(), errors),
         }
     }
+
+    #[test]
+    fn chunked_solve_produces_valid_result() {
+        use crate::scir::{scir_solve_chunked, scir_transitions};
+        let circ = extract_scmr_gates("../demo/3_17_13.qasm");
+        let arch = compact_layout(circ.qubits.len());
+        let result = scir_solve_chunked(&circ, &arch, 3);
+        serde_json::to_writer(std::io::stdout(), &result).unwrap();
+        assert!(!result.steps.is_empty(), "chunked result should have steps");
+        // All circuit gates must appear in implemented_gates across all steps.
+        let all_implemented: std::collections::HashSet<usize> = result.steps.iter()
+            .flat_map(|s| s.implemented_gates.iter().map(|ig| ig.gate.id))
+            .collect();
+        for gate in &circ.gates {
+            assert!(all_implemented.contains(&gate.id),
+                "gate {} not implemented in chunked result", gate.id);
+        }
+        let registry = default_registry();
+        let transitions = |step: &crate::scir::ScirStep| scir_transitions(step, &arch);
+        match check_result(&result, &arch, &registry, &transitions) {
+            Ok(()) => {}
+            Err(errors) => panic!("checker found {} error(s): {:?}", errors.len(), errors),
+        }
+    }
 }

@@ -5,7 +5,8 @@ use petgraph::{graph::NodeIndex, Graph};
 use serde::Serialize;
 use rand::Rng;
 
-use solver::{backend::{solve, solve_joint_optimize_parallel, solve_parallel}, structures::*, utils::*};
+use rayon::prelude::*;
+use solver::{backend::{solve, solve_from_map, solve_joint_optimize_parallel, solve_parallel}, structures::*, utils::*};
 #[derive(Debug, Serialize, Clone)]
 pub struct ScirArchitecture {
     pub width: usize,
@@ -326,6 +327,11 @@ impl GateDef<ScirArchitecture, ScirGateImplementation> for MoveGateDef {
             .flat_map(|ig| ig.gate.qubits.iter().cloned())
             .collect();
 
+        // Build a reverse map so we can look up which qubit is at a given location.
+        let loc_to_qubit: HashMap<Location, Qubit> = step.map.iter()
+            .map(|(q, ps)| (ps.location, *q))
+            .collect();
+
         let free_ancilla_vec: Vec<Location> = free_ancilla.iter().cloned().collect();
         let mut gates = Vec::new();
         let mut rng = rand::thread_rng();
@@ -337,7 +343,9 @@ impl GateDef<ScirArchitecture, ScirGateImplementation> for MoveGateDef {
 
             for path in all_paths(arch, starts, free_ancilla_vec.clone(), blocked.to_vec()) {
                 let target_loc = *path.last().unwrap();
-                let anc_qubit = Qubit::new_ancilla(target_loc);
+                // Use the qubit currently mapped to target_loc, not the native ancilla ID,
+                // so that map_effect swaps with the correct qubit after prior MOVEs.
+                let anc_qubit = loc_to_qubit.get(&target_loc).copied().unwrap();
                 gates.push(ImplementedGate {
                     gate: Gate {
                         operation: Operation::Move,
@@ -585,4 +593,301 @@ pub fn scir_solve_joint_optimize_parallel(c: &Circuit, a: &ScirArchitecture) -> 
         &registry.duration_fn(),
         &registry.map_effect_fn(),
     );
+}
+
+/// Solves `c` starting from a pre-computed algorithm-qubit map, bypassing mapping search.
+pub fn scir_solve_with_map(c: &Circuit, a: &ScirArchitecture, map: &QubitMap) -> CompilerResult<ScirGateImplementation> {
+    let registry = default_registry();
+    let transitions = |step: &ScirStep| scir_transitions(step, a);
+    let implement_gate = registry.implement_gate_fn();
+    let duration_fn = registry.duration_fn();
+    let map_effect_fn = registry.map_effect_fn();
+    solve_from_map(
+        c,
+        a,
+        map,
+        &transitions,
+        &implement_gate,
+        scir_step_cost,
+        true,
+        &duration_fn,
+        &map_effect_fn,
+    )
+}
+
+/// Generates MOVE steps to transform the algorithm-qubit positions in `from` to
+/// those in `to`. Returns a `CompilerResult` with no circuit gates — only transitions.
+pub fn reconcile_maps(
+    from: &QubitMap,
+    to: &QubitMap,
+    arch: &ScirArchitecture,
+) -> CompilerResult<ScirGateImplementation> {
+    let registry = default_registry();
+    let map_effect_fn = registry.map_effect_fn();
+
+    let mut current = ScirStep {
+        time: 0,
+        map: from.clone(),
+        implemented_gates: HashSet::new(),
+        in_progress: HashMap::new(),
+    };
+
+    let mut steps = vec![current.clone()];
+    let mut transitions_taken: Vec<String> = vec![];
+
+    loop {
+        let all_done = to.iter()
+            .filter(|(q, _)| !q.is_ancilla())
+            .all(|(q, ps)| current.map.get(q).map(|cps| cps.location) == Some(ps.location));
+        if all_done {
+            break;
+        }
+
+        // Use scir_transitions so every chosen repr is guaranteed valid for the checker.
+        let candidates = scir_transitions(&current, arch);
+
+        // Among all MOVEs in candidates that affect a misplaced algorithm qubit, pick the
+        // one whose landing location is closest (on the raw architecture graph) to that
+        // qubit's target. This makes progress even when the target is temporarily blocked
+        // by another algorithm qubit that hasn't been reconciled yet.
+        let mut best: Option<(ScirTransition, usize)> = None;
+        for (q, target_ps) in to.iter().filter(|(q, _)| !q.is_ancilla()) {
+            if current.map.get(q).map(|ps| ps.location) == Some(target_ps.location) {
+                continue;
+            }
+            for t in &candidates {
+                if let Some(ig) = &t.gate {
+                    if ig.gate.qubits[0] != *q { continue; }
+                    let dest = current.map[&ig.gate.qubits[1]].location;
+                    let dist = shortest_path(arch, vec![dest], vec![target_ps.location], vec![])
+                        .map(|p| p.len().saturating_sub(1))
+                        .unwrap_or(usize::MAX);
+                    if best.as_ref().map_or(true, |&(_, d)| dist < d) {
+                        best = Some((ScirTransition {
+                            gate: Some(ig.clone()),
+                            duration: t.duration,
+                        }, dist));
+                    }
+                }
+            }
+        }
+        let chosen = best.map(|(t, _)| t);
+
+        match chosen {
+            Some(t) => {
+                transitions_taken.push(t.repr());
+                current = t.apply(&current);
+                current.apply_completions(&map_effect_fn);
+                steps.push(current.clone());
+                // Drain in_progress with identity transitions.
+                while !current.in_progress.is_empty() {
+                    let id_t = ScirTransition { gate: None, duration: 0 };
+                    transitions_taken.push(id_t.repr());
+                    current = id_t.apply(&current);
+                    current.apply_completions(&map_effect_fn);
+                    steps.push(current.clone());
+                }
+            }
+            None => {
+                let id_t = ScirTransition { gate: None, duration: 0 };
+                transitions_taken.push(id_t.repr());
+                current = id_t.apply(&current);
+                current.apply_completions(&map_effect_fn);
+                steps.push(current.clone());
+            }
+        }
+
+    }
+
+    CompilerResult {
+        steps,
+        transitions: transitions_taken,
+        cost: 0.0,
+        thread_id: None,
+        elapsed_time: None,
+    }
+}
+
+/// Adjusts all time values in a CompilerResult by `offset`.
+fn offset_result(
+    result: CompilerResult<ScirGateImplementation>,
+    offset: usize,
+) -> CompilerResult<ScirGateImplementation> {
+    let steps = result.steps.into_iter().map(|s| ScirStep {
+        time: s.time + offset,
+        map: s.map,
+        implemented_gates: s.implemented_gates,
+        in_progress: s.in_progress.into_iter().map(|(ig, finish)| (ig, finish + offset)).collect(),
+    }).collect();
+    CompilerResult { steps, transitions: result.transitions, cost: result.cost, thread_id: result.thread_id, elapsed_time: result.elapsed_time }
+}
+
+/// Drains any remaining `in_progress` gates from the last step of a result by appending
+/// identity steps until `in_progress` is empty. This ensures the result ends with a
+/// fully-settled map so it can be cleanly stitched to a subsequent result.
+fn drain_in_progress(result: &mut CompilerResult<ScirGateImplementation>) {
+    let registry = default_registry();
+    let map_effect_fn = registry.map_effect_fn();
+    let mut current = result.steps.last().cloned().unwrap();
+    while !current.in_progress.is_empty() {
+        let id_t = ScirTransition { gate: None, duration: 0 };
+        result.transitions.push(id_t.repr());
+        current = id_t.apply(&current);
+        current.apply_completions(&map_effect_fn);
+        result.steps.push(current.clone());
+    }
+}
+
+/// Stitches a sequence of `CompilerResult`s into one, adjusting times so they form
+/// a contiguous timeline.
+///
+/// Each result must end with empty `in_progress` (use `drain_in_progress` first).
+/// An explicit "id" transition is inserted at each stitch boundary so transition
+/// indices stay aligned and `finish_at` values are computed with the correct step time.
+fn combine_results(
+    results: Vec<CompilerResult<ScirGateImplementation>>,
+) -> CompilerResult<ScirGateImplementation> {
+    let mut all_steps: Vec<ScirStep> = Vec::new();
+    let mut all_transitions: Vec<String> = Vec::new();
+    let mut total_cost = 0.0;
+    let mut time_offset = 0usize;
+
+    for (idx, result) in results.into_iter().enumerate() {
+        let last_time = result.steps.last().map(|s| s.time).unwrap_or(0);
+        let shifted = offset_result(result, time_offset);
+        total_cost += shifted.cost;
+        // Add a boundary "id" transition between this result and the previous one.
+        // This keeps transition indices aligned and advances the step time by 1 so
+        // that subsequent finish_at values (which use step.time+1) are correct.
+        if idx > 0 {
+            all_transitions.push("id".to_string());
+        }
+        all_transitions.extend(shifted.transitions);
+        all_steps.extend(shifted.steps);
+        time_offset += last_time + 1;
+    }
+
+    CompilerResult {
+        steps: all_steps,
+        transitions: all_transitions,
+        cost: total_cost,
+        thread_id: None,
+        elapsed_time: None,
+    }
+}
+
+/// Renames ancilla qubit IDs throughout a result using `rename`, a map from old to new IDs.
+/// Ancilla IDs are arbitrary labels, so renaming them consistently across all steps,
+/// gates, and transition strings preserves the physical semantics of the result.
+fn rename_result(
+    result: CompilerResult<ScirGateImplementation>,
+    rename: &HashMap<Qubit, Qubit>,
+) -> CompilerResult<ScirGateImplementation> {
+    if rename.is_empty() { return result; }
+
+    let rq = |q: &Qubit| *rename.get(q).unwrap_or(q);
+    let rename_ig = |ig: ImplementedGate<ScirGateImplementation>| ImplementedGate {
+        gate: Gate { qubits: ig.gate.qubits.iter().map(rq).collect(), ..ig.gate },
+        implementation: ig.implementation,
+    };
+
+    let steps = result.steps.into_iter().map(|step| {
+        let map = step.map.into_iter().map(|(q, ps)| (rq(&q), ps)).collect();
+        let in_progress = step.in_progress.into_iter()
+            .map(|(ig, t)| (rename_ig(ig), t)).collect();
+        let implemented_gates = step.implemented_gates.into_iter()
+            .map(rename_ig).collect();
+        ScirStep { map, in_progress, implemented_gates, ..step }
+    }).collect();
+
+    // Transition strings encode ancilla IDs as "move_q{alg}_to_a{anc_idx}".
+    // Build anc_idx rename: old get_anc_index() -> new get_anc_index().
+    let anc_idx_rename: HashMap<usize, usize> = rename.iter()
+        .filter(|(q, _)| q.is_ancilla())
+        .map(|(old, new)| (old.get_anc_index(), new.get_anc_index()))
+        .collect();
+
+    let transitions = result.transitions.into_iter().map(|t| {
+        if let Some(rest) = t.strip_prefix("move_") {
+            if let Some((alg_part, anc_part)) = rest.split_once("_to_a") {
+                if let Ok(idx) = anc_part.parse::<usize>() {
+                    let new_idx = *anc_idx_rename.get(&idx).unwrap_or(&idx);
+                    return format!("move_{}_to_a{}", alg_part, new_idx);
+                }
+            }
+        }
+        t
+    }).collect();
+
+    CompilerResult { steps, transitions, ..result }
+}
+
+/// Builds a rename map from a reconcile's final map: native ancilla ID for each
+/// location → the actual ancilla ID currently at that location.
+fn build_ancilla_rename(final_map: &QubitMap) -> HashMap<Qubit, Qubit> {
+    final_map.iter()
+        .filter(|(q, ps)| q.is_ancilla() && **q != Qubit::new_ancilla(ps.location))
+        .map(|(q, ps)| (Qubit::new_ancilla(ps.location), *q))
+        .collect()
+}
+
+/// Solves a circuit in parallel by splitting into `n_chunks` independent sub-circuits.
+///
+/// All chunks start from the same initial map M_0 (derived by solving chunk 0).
+/// Each chunk is solved and (except the last) reconciled back to M_0 in parallel.
+/// At each chunk boundary, ancilla qubit IDs in the subsequent chunk (and its reconcile)
+/// are renamed to match the ancilla IDs left by the preceding reconcile, keeping the
+/// stitched result consistent without physically moving ancillas.
+pub fn scir_solve_chunked(
+    circ: &Circuit,
+    arch: &ScirArchitecture,
+    n_chunks: usize,
+) -> CompilerResult<ScirGateImplementation> {
+    let chunks = chunk_circuit(circ, n_chunks);
+
+    // Solve chunk 0 to discover a good initial algorithm-qubit map M_0.
+    let seed_result = scir_solve(&chunks[0], arch);
+    let m0: QubitMap = seed_result.steps[0].map.iter()
+        .filter(|(q, _)| !q.is_ancilla())
+        .map(|(q, ps)| (*q, ps.clone()))
+        .collect();
+
+    let n = chunks.len();
+
+    // Solve all chunks in parallel from M_0; reconcile all but the last back to M_0.
+    let chunk_pairs: Vec<(CompilerResult<ScirGateImplementation>, Option<CompilerResult<ScirGateImplementation>>)> =
+        chunks.par_iter().enumerate().map(|(i, chunk)| {
+            let mut result = scir_solve_with_map(chunk, arch, &m0);
+            drain_in_progress(&mut result);
+            let reconcile = if i < n - 1 {
+                Some(reconcile_maps(&result.steps.last().unwrap().map, &m0, arch))
+            } else {
+                None
+            };
+            (result, reconcile)
+        }).collect();
+
+    // Flatten, renaming ancilla IDs at each chunk boundary so the stitched maps are
+    // consistent: the first step of chunk i+1 uses the same ancilla IDs as the last
+    // step of reconcile i.
+    let mut sequence: Vec<CompilerResult<ScirGateImplementation>> = Vec::new();
+    let mut rename: HashMap<Qubit, Qubit> = HashMap::new();
+
+    for (mut result, opt_reconcile) in chunk_pairs {
+        if !rename.is_empty() {
+            result = rename_result(result, &rename);
+        }
+        if let Some(mut rec) = opt_reconcile {
+            if !rename.is_empty() {
+                rec = rename_result(rec, &rename);
+            }
+            rename = build_ancilla_rename(&rec.steps.last().unwrap().map);
+            sequence.push(result);
+            sequence.push(rec);
+        } else {
+            sequence.push(result);
+        }
+    }
+
+    combine_results(sequence)
 }

@@ -889,3 +889,39 @@ pub fn solve_joint_optimize_parallel<
         })
         .expect("num_trials should be > 0")
 }
+
+/// Solves a circuit starting from a given initial algorithm-qubit map, skipping
+/// the mapping heuristic search. Ancilla qubits are added automatically (as in `route`).
+pub fn solve_from_map<
+    A: Architecture + Send + Sync + Clone + 'static,
+    R: Transition<G, A> + Debug,
+    G: GateImplementation + Debug,
+    I: IntoIterator<Item = G>,
+    J: IntoIterator<Item = R>,
+>(
+    c: &Circuit,
+    arch: &A,
+    initial_map: &QubitMap,
+    transitions: &impl Fn(&Step<G>) -> J,
+    implement_gate: &impl Fn(&Step<G>, &A, &Gate) -> I,
+    step_cost: fn(&Step<G>, &A) -> f64,
+    explore_routing_orders: bool,
+    duration_fn: &impl Fn(&Gate) -> usize,
+    map_effect_fn: &impl Fn(&Gate, &G, &QubitMap) -> HashMap<Qubit, PatchState>,
+) -> CompilerResult<G> {
+    let crit_table = &build_criticality_table(c);
+    route(
+        c,
+        arch,
+        initial_map,
+        transitions,
+        implement_gate,
+        step_cost,
+        &|_c, _m| 0.0,
+        explore_routing_orders,
+        crit_table,
+        0,
+        duration_fn,
+        map_effect_fn,
+    )
+}

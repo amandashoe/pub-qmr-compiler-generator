@@ -432,6 +432,15 @@ pub fn all_paths<A: Architecture>(
         .filter(|x| loc_to_node.contains_key(x))
         .cloned()
         .collect();
+    // Length-1 paths: starts that are also valid endpoints. The DFS below initialises
+    // `visited` with each start node and only checks endpoints among its *neighbours*,
+    // so a start that is itself an end is never yielded by the DFS. Emit those here.
+    let mut direct_paths: Vec<Vec<Location>> = unblocked_starts.iter()
+        .filter(|s| ends.contains(s))
+        .map(|s| vec![*s])
+        .collect();
+    direct_paths.reverse(); // pop() yields them in original order
+
     let mut start_counter = 0;
     let mut visited = Vec::new();
     let mut stack: Vec<std::vec::IntoIter<NodeIndex>> = Vec::new();
@@ -443,6 +452,9 @@ pub fn all_paths<A: Architecture>(
         visited.push(unblocked_starts[start_counter]);
     }
     from_fn(move || {
+        if let Some(path) = direct_paths.pop() {
+            return Some(path);
+        }
         let mut exhausted = start_counter >= unblocked_starts.len();
         while !exhausted {
             if let Some(children) = stack.last_mut() {
@@ -665,6 +677,27 @@ pub fn build_interaction_graph(c: &Circuit) -> Graph<Qubit, usize> {
     }
     return g;
 }
+/// Splits `circ` into `n` balanced chunks by circuit layers.
+/// Each chunk is a `Circuit` with the same qubit set as the original.
+pub fn chunk_circuit(circ: &Circuit, n: usize) -> Vec<Circuit> {
+    assert!(n > 0, "chunk count must be positive");
+    let layers: Vec<Vec<Gate>> = circ.layers().collect();
+    let total = layers.len();
+    let mut chunks: Vec<Circuit> = Vec::with_capacity(n);
+    let base = total / n;
+    let extra = total % n;
+    let mut start = 0;
+    for i in 0..n {
+        let end = start + base + if i < extra { 1 } else { 0 };
+        let gates: Vec<Gate> = layers[start..end].iter().flatten().cloned().collect();
+        chunks.push(circuit_from_gates(&gates));
+        // carry the full qubit set so each chunk knows all logical qubits
+        chunks.last_mut().unwrap().qubits = circ.qubits.clone();
+        start = end;
+    }
+    chunks
+}
+
 pub fn circuit_to_layers(c: &mut Circuit) -> Vec<Vec<Gate>> {
     let mut layers = vec![];
     while !c.gates.is_empty() {
