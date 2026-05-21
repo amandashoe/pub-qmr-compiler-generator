@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
+
 use std::time::Instant;
 use std::{collections::HashMap, fmt::Debug};
 
@@ -265,6 +266,7 @@ fn route<
                 steps.push(s);
                 trans_taken.push(trans.repr());
                 cost += trans.cost(arch);
+                println!("gates remaining: {}", current_circ.gates.len());
             }
             None => {
                 panic!("No valid next step found");

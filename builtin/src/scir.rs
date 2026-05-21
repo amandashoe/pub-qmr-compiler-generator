@@ -822,13 +822,31 @@ fn rename_result(
     CompilerResult { steps, transitions, ..result }
 }
 
-/// Builds a rename map from a reconcile's final map: native ancilla ID for each
-/// location → the actual ancilla ID currently at that location.
-fn build_ancilla_rename(final_map: &QubitMap) -> HashMap<Qubit, Qubit> {
-    final_map.iter()
-        .filter(|(q, ps)| q.is_ancilla() && **q != Qubit::new_ancilla(ps.location))
-        .map(|(q, ps)| (Qubit::new_ancilla(ps.location), *q))
+/// Builds a rename map so that `source_map`'s ancilla IDs align with `target_map`.
+/// For each ancilla `q` in `source_map` at location `l`, if `target_map` has a
+/// different qubit `q'` at `l`, emits `rename[q] = q'`.
+fn build_ancilla_rename(target_map: &QubitMap, source_map: &QubitMap) -> HashMap<Qubit, Qubit> {
+    let loc_to_q: HashMap<Location, Qubit> = target_map.iter()
+        .map(|(q, ps)| (ps.location, *q))
+        .collect();
+    source_map.iter()
+        .filter(|(q, _)| q.is_ancilla())
+        .filter_map(|(q, ps)| {
+            let target_q = *loc_to_q.get(&ps.location)?;
+            if target_q != *q { Some((*q, target_q)) } else { None }
+        })
         .collect()
+}
+
+/// Convenience: renames native ancilla IDs (Qubit::new_ancilla(l) at each location l)
+/// to the displaced IDs found in `map`. Used when the next chunk starts from a fresh
+/// solve (native IDs) but the preceding result left ancillae in non-native positions.
+fn build_ancilla_rename_from_native(map: &QubitMap) -> HashMap<Qubit, Qubit> {
+    let native_source: QubitMap = map.iter()
+        .filter(|(q, _)| q.is_ancilla())
+        .map(|(_, ps)| (Qubit::new_ancilla(ps.location), ps.clone()))
+        .collect();
+    build_ancilla_rename(map, &native_source)
 }
 
 /// Solves a circuit in parallel by splitting into `n_chunks` independent sub-circuits.
@@ -881,10 +899,208 @@ pub fn scir_solve_chunked(
             if !rename.is_empty() {
                 rec = rename_result(rec, &rename);
             }
-            rename = build_ancilla_rename(&rec.steps.last().unwrap().map);
+            rename = build_ancilla_rename_from_native(&rec.steps.last().unwrap().map);
             sequence.push(result);
             sequence.push(rec);
         } else {
+            sequence.push(result);
+        }
+    }
+
+    combine_results(sequence)
+}
+
+/// Parses a MOVE transition repr like "move_q3_to_a7" and returns a reconstructed
+/// ImplementedGate. The `gate_id` is used as the Gate's id field (must be unique per
+/// in_progress HashMap to avoid key collisions).
+fn parse_move_repr(
+    repr: &str,
+    gate_id: usize,
+) -> Option<ImplementedGate<ScirGateImplementation>> {
+    let rest = repr.strip_prefix("move_")?;
+    let (alg_part, anc_part) = rest.split_once("_to_a")?;
+    let alg_idx: usize = alg_part.strip_prefix("q")?.parse().ok()?;
+    let anc_idx: usize = anc_part.parse().ok()?;
+    Some(ImplementedGate {
+        gate: Gate {
+            operation: Operation::Move,
+            qubits: vec![
+                Qubit::new(alg_idx),
+                Qubit::new_ancilla(Location::new(anc_idx)),
+            ],
+            id: gate_id,
+        },
+        implementation: ScirGateImplementation { ancillae: vec![] },
+    })
+}
+
+/// Reverses a `CompilerResult` so that it represents the same qubit movements
+/// in the opposite temporal order.
+///
+/// MOVE gates have duration=2, so a MOVE at transition k causes a map change
+/// between steps k+2 and k+3 (the checker applies it when intermediate_time=k+3
+/// and finish_at=k+3). For a map change between reversed steps p and p+1, the
+/// MOVE must be placed at reversed transition p-2 (finish_at = p+1).
+///
+/// If any MOVE was near the END of the original result (original transition j
+/// with j > n-6), its correct reversed position p-2 = n-6-j would be negative.
+/// We prepend `pad` identity steps to shift everything into non-negative range.
+fn reverse_result(
+    mut result: CompilerResult<ScirGateImplementation>,
+) -> CompilerResult<ScirGateImplementation> {
+    drain_in_progress(&mut result);
+    let n = result.steps.len(); // number of steps; n-1 transitions
+    if n == 0 {
+        return result;
+    }
+
+    let move_duration = MoveGateDef.duration(); // 2
+
+    // Collect (original_transition_index, repr) for every MOVE in the forward result.
+    let move_positions: Vec<(usize, String)> = result
+        .transitions
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.starts_with("move_"))
+        .map(|(j, t)| (j, t.clone()))
+        .collect();
+
+    // For original MOVE at transition j, its map change in the reversed result
+    // falls between reversed steps (n-4-j) and (n-3-j) (before padding).
+    // The MOVE must be at reversed transition (n-4-j) - 2 = n-6-j.
+    // Compute the minimum reversed position to determine required padding.
+    let min_rev_pos: isize = move_positions
+        .iter()
+        .map(|(j, _)| (n as isize) - 6 - (*j as isize))
+        .min()
+        .unwrap_or(0);
+    let pad = if min_rev_pos < 0 { (-min_rev_pos) as usize } else { 0 };
+
+    let total_steps = n + pad;
+    let total_transitions = (n - 1) + pad;
+
+    // Build reversed transitions: start with all "id", then place each MOVE at
+    // its corrected reversed position.
+    let mut rev_transitions: Vec<String> = vec!["id".to_string(); total_transitions];
+    let mut gate_id: usize = usize::MAX / 2;
+    for (j, repr) in &move_positions {
+        let pos = (pad as isize + (n as isize) - 6 - (*j as isize)) as usize;
+        rev_transitions[pos] = repr.clone();
+    }
+
+    // Reversed maps: `pad` copies of the last (drained) map, then original steps reversed.
+    let last_map = result.steps.last().unwrap().map.clone();
+    let rev_maps: Vec<QubitMap> = (0..pad)
+        .map(|_| last_map.clone())
+        .chain(result.steps.iter().rev().map(|s| s.map.clone()))
+        .collect();
+
+    // Reversed implemented_gates: empty for pad steps, then original steps reversed.
+    let rev_implemented: Vec<HashSet<ImplementedGate<ScirGateImplementation>>> = (0..pad)
+        .map(|_| HashSet::new())
+        .chain(result.steps.iter().rev().map(|s| s.implemented_gates.clone()))
+        .collect();
+
+    // Reconstruct in_progress by simulating forward through rev_transitions.
+    let mut pending: Vec<(ImplementedGate<ScirGateImplementation>, usize)> = Vec::new();
+    let mut in_progress_per_step: Vec<HashMap<ImplementedGate<ScirGateImplementation>, usize>> =
+        Vec::with_capacity(total_steps);
+
+    for k in 0..total_steps {
+        let ip: HashMap<_, _> = pending
+            .iter()
+            .filter(|(_, fa)| *fa > k)
+            .map(|(ig, fa)| (ig.clone(), *fa))
+            .collect();
+        in_progress_per_step.push(ip);
+
+        if k < total_transitions {
+            if let Some(ig) = parse_move_repr(&rev_transitions[k], gate_id) {
+                gate_id = gate_id.wrapping_sub(1);
+                let finish_at = k + 1 + move_duration;
+                pending.push((ig, finish_at));
+            }
+            pending.retain(|(_, fa)| *fa > k + 1);
+        }
+    }
+
+    let steps: Vec<ScirStep> = (0..total_steps)
+        .map(|k| ScirStep {
+            time: k,
+            map: rev_maps[k].clone(),
+            implemented_gates: rev_implemented[k].clone(),
+            in_progress: in_progress_per_step[k].clone(),
+        })
+        .collect();
+
+    CompilerResult {
+        steps,
+        transitions: rev_transitions,
+        cost: result.cost,
+        thread_id: None,
+        elapsed_time: None,
+    }
+}
+
+/// Solves a circuit in parallel using alternating-direction chunks to reduce
+/// the number of reconcile steps by approximately half.
+///
+/// Even-indexed chunks (0, 2, 4, …) are routed forward from M_0.
+/// Odd-indexed chunks (1, 3, 5, …) are routed by reversing the sub-circuit,
+/// solving from M_0, then reversing the result so it runs M_end'→M_0.
+///
+/// Seams:
+///   even→odd  requires a reconcile (M_end_even → M_end_odd')
+///   odd→even  requires no reconcile (reversed odd chunk ends at M_0)
+pub fn scir_solve_chunked_alternating(
+    circ: &Circuit,
+    arch: &ScirArchitecture,
+    n_chunks: usize,
+) -> CompilerResult<ScirGateImplementation> {
+    let chunks = chunk_circuit(circ, n_chunks);
+    let seed_result = scir_solve(&chunks[0], arch);
+    let m0: QubitMap = seed_result.steps[0].map.iter()
+        .filter(|(q, _)| !q.is_ancilla())
+        .map(|(q, ps)| (*q, ps.clone()))
+        .collect();
+    let n = chunks.len();
+
+    let chunk_results: Vec<CompilerResult<ScirGateImplementation>> = chunks
+        .par_iter()
+        .enumerate()
+        .map(|(i, chunk)| {
+            if i % 2 == 0 {
+                let mut r = scir_solve_with_map(chunk, arch, &m0);
+                drain_in_progress(&mut r);
+                r
+            } else {
+                // reverse_result calls drain_in_progress internally
+                reverse_result(scir_solve_with_map(&chunk.reversed(), arch, &m0))
+            }
+        })
+        .collect();
+
+    // Pre-extract odd chunk start maps before chunk_results is consumed below.
+    let odd_start_maps: Vec<Option<QubitMap>> = chunk_results.iter()
+        .enumerate()
+        .map(|(i, r)| (i % 2 == 1).then(|| r.steps[0].map.clone()))
+        .collect();
+
+    let mut sequence: Vec<CompilerResult<ScirGateImplementation>> = Vec::new();
+    let mut rename: HashMap<Qubit, Qubit> = HashMap::new();
+
+    for (i, result) in chunk_results.into_iter().enumerate() {
+        let result = rename_result(result, &rename);
+        if i + 1 == n {
+            sequence.push(result);
+        } else if i % 2 == 0 {
+            let raw_odd_start = odd_start_maps[i + 1].as_ref().unwrap();
+            let rec = reconcile_maps(&result.steps.last().unwrap().map, raw_odd_start, arch);
+            rename = build_ancilla_rename(&rec.steps.last().unwrap().map, raw_odd_start);
+            sequence.push(result);
+            sequence.push(rec);
+        } else {
+            rename = build_ancilla_rename_from_native(&result.steps.last().unwrap().map);
             sequence.push(result);
         }
     }
