@@ -83,12 +83,12 @@ fn check_realizations(
     };
 
     for ig in &step.implemented_gates {
-        let valid: HashSet<ScirGateImplementation> = registry
+        let valid = registry
             .get_def(&ig.gate.gate_type())
-            .map(|def| def.realizations(&empty_step, arch, &ig.gate).collect())
-            .unwrap_or_default();
+            .map(|def| def.is_valid_realization(&empty_step, arch, &ig.gate, &ig.implementation))
+            .unwrap_or(false);
 
-        if !valid.contains(&ig.implementation) {
+        if !valid {
             errors.push(CheckError::InvalidRealization {
                 step_idx,
                 gate_id: ig.gate.id,
@@ -169,14 +169,14 @@ fn check_map_transition<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scir::{compact_layout, default_registry, scir_solve, scir_transitions};
+    use crate::scir::{compact_layout, default_registry, scir_solve, scir_transitions, test_compact};
     use solver::utils::extract_scmr_gates;
 
     #[test]
     fn checker_passes_on_3_17_13() {
         let circ = extract_scmr_gates("../demo/3_17_13.qasm");
         let arch = compact_layout(circ.qubits.len());
-        let result = scir_solve(&circ, &arch);
+        let result = scir_solve(&circ, &arch, false);
         let registry = default_registry();
 
         // serde_json::to_writer(std::io::stdout(), &result).unwrap();
@@ -192,7 +192,7 @@ mod tests {
     fn alternating_chunked_solve_produces_valid_result() {
         use crate::scir::{scir_solve_chunked_alternating, scir_transitions};
         let circ = extract_scmr_gates("../demo/3_17_13.qasm");
-        let arch = compact_layout(circ.qubits.len());
+        let arch = test_compact(circ.qubits.len());
         let result = scir_solve_chunked_alternating(&circ, &arch, 4);
         // serde_json::to_writer(std::io::stdout(), &result).unwrap();
         assert!(!result.steps.is_empty(), "alternating result should have steps");
@@ -215,7 +215,7 @@ mod tests {
     fn chunked_solve_produces_valid_result() {
         use crate::scir::{scir_solve_chunked, scir_transitions};
         let circ = extract_scmr_gates("../demo/3_17_13.qasm");
-        let arch = compact_layout(circ.qubits.len());
+        let arch = test_compact(circ.qubits.len());
         let result = scir_solve_chunked(&circ, &arch, 3);
         // serde_json::to_writer(std::io::stdout(), &result).unwrap();
         assert!(!result.steps.is_empty(), "chunked result should have steps");

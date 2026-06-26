@@ -368,6 +368,13 @@ pub trait GateDef<A: Architecture, I: GateImplementation> {
         HashMap::new()
     }
 
+    /// Returns true if `implementation` is a valid realization of `gate` in `step`.
+    /// Default checks membership in `realizations`. Override for more efficient or
+    /// comprehensive validation (e.g. using all_paths instead of shortest_path).
+    fn is_valid_realization(&self, step: &Step<I>, arch: &A, gate: &Gate, implementation: &I) -> bool {
+        self.realizations(step, arch, gate).any(|r| &r == implementation)
+    }
+
     /// Valid (gate, implementation) pairs that this gate type can contribute as transitions
     /// from the current step. Used for gates that are not pre-specified in the circuit
     /// (e.g. MOVE), where the gate itself is derived from the current state.

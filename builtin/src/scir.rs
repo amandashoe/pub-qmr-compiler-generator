@@ -103,6 +103,33 @@ pub fn compact_layout(alg_qubit_count: usize) -> ScirArchitecture {
     };
 }
 
+/// Like compact_layout but all algorithm qubits are placed consecutively in row 1,
+/// with no gaps between them. Any gate between non-adjacent qubits requires MOVEs.
+pub fn test_compact(alg_qubit_count: usize) -> ScirArchitecture {
+    // Wide enough that all qubits fit side-by-side in one interior row.
+    let width = ( alg_qubit_count) + 1;
+    let height = 5;
+    let alg_qubits: Vec<Location> = (1..=alg_qubit_count)
+        .map(|col| Location::new(width + col))
+        .collect();
+    let mut perimeter = Vec::new();
+    let top_edge = (0..width).map(|i| Location::new(i));
+    let right_edge = (1..height).map(|i| Location::new(i * width + width - 1));
+    let bottom_edge = (0..width - 1)
+        .rev()
+        .map(|i| Location::new(i + width * (height - 1)));
+    let left_edge = (1..height - 1).rev().map(|i| Location::new(i * width));
+    perimeter.extend(top_edge);
+    perimeter.extend(right_edge);
+    perimeter.extend(bottom_edge);
+    perimeter.extend(left_edge);
+    let mut magic_state_qubits = Vec::new();
+    for i in (1..perimeter.len()).step_by(2) {
+        magic_state_qubits.push(perimeter[i]);
+    }
+    ScirArchitecture { width, height, alg_qubits, magic_state_qubits }
+}
+
 pub fn square_sparse_layout(alg_qubit_count: usize) -> ScirArchitecture {
     let agc = alg_qubit_count as f64;
     let width = 2 * (agc.sqrt().ceil() as usize) + 3;
@@ -183,7 +210,7 @@ impl Transition<ScirGateImplementation, ScirArchitecture> for ScirTransition {
     fn cost(&self, _arch: &ScirArchitecture) -> f64 {
         match &self.gate {
             None => 0.0,
-            Some(_) => 2.0,
+            Some(_) => 1.0,
         }
     }
 }
@@ -194,6 +221,7 @@ pub fn scir_transitions(step: &ScirStep, arch: &ScirArchitecture) -> Vec<ScirTra
     let blocked = blocked_locations(step, arch);
     let mut transitions = vec![ScirTransition { gate: None, duration: 0 }];
     transitions.extend(registry.transition_gates(step, arch, &free_ancilla, &blocked));
+    println!("generated {} transitions", transitions.len());
     transitions
 }
 
@@ -253,10 +281,16 @@ impl GateDef<ScirArchitecture, ScirGateImplementation> for CxGateDef {
         let (cpos, tpos) = (step.map[&gate.qubits[0]].location, step.map[&gate.qubits[1]].location);
         let starts = vertical_neighbors(cpos, arch.width, arch.height);
         let ends = horizontal_neighbors(tpos, arch.width);
-        Box::new(all_paths(arch, starts, ends, blocked).map(|p| ScirGateImplementation { ancillae: p }))
+        Box::new(shortest_path(arch, starts, ends, blocked).into_iter().map(|p| ScirGateImplementation { ancillae: p }))
     }
 
-    // map_effect: default (CX does not move qubits)
+    fn is_valid_realization(&self, step: &ScirStep, arch: &ScirArchitecture, gate: &Gate, implementation: &ScirGateImplementation) -> bool {
+        let blocked = blocked_locations(step, arch);
+        let (cpos, tpos) = (step.map[&gate.qubits[0]].location, step.map[&gate.qubits[1]].location);
+        let starts = vertical_neighbors(cpos, arch.width, arch.height);
+        let ends = horizontal_neighbors(tpos, arch.width);
+        all_paths(arch, starts, ends, blocked).any(|p| p == implementation.ancillae)
+    }
 }
 
 struct TGateDef;
@@ -279,10 +313,20 @@ impl GateDef<ScirArchitecture, ScirGateImplementation> for TGateDef {
             .iter()
             .flat_map(|&m| horizontal_neighbors(m, arch.width))
             .collect();
-        Box::new(all_paths(arch, starts, ends, blocked).map(|p| ScirGateImplementation { ancillae: p }))
+        Box::new(shortest_path(arch, starts, ends, blocked).into_iter().map(|p| ScirGateImplementation { ancillae: p }))
     }
 
-    // map_effect: default (T gate does not move qubits)
+    fn is_valid_realization(&self, step: &ScirStep, arch: &ScirArchitecture, gate: &Gate, implementation: &ScirGateImplementation) -> bool {
+        let blocked = blocked_locations(step, arch);
+        let pos = step.map[&gate.qubits[0]].location;
+        let starts = vertical_neighbors(pos, arch.width, arch.height);
+        let ends: Vec<Location> = arch
+            .magic_state_qubits
+            .iter()
+            .flat_map(|&m| horizontal_neighbors(m, arch.width))
+            .collect();
+        all_paths(arch, starts, ends, blocked).any(|p| p == implementation.ancillae)
+    }
 }
 
 struct MoveGateDef;
@@ -332,20 +376,14 @@ impl GateDef<ScirArchitecture, ScirGateImplementation> for MoveGateDef {
             .map(|(q, ps)| (ps.location, *q))
             .collect();
 
-        let free_ancilla_vec: Vec<Location> = free_ancilla.iter().cloned().collect();
         let mut gates = Vec::new();
         let mut rng = rand::thread_rng();
         for (qubit, ps) in &step.map {
             if qubit.is_ancilla() || in_progress_qubits.contains(qubit) {
                 continue;
             }
-            let starts = free_ancilla_neighbors(ps.location, arch, free_ancilla);
-
-            for path in all_paths(arch, starts, free_ancilla_vec.clone(), blocked.to_vec()) {
-                let target_loc = *path.last().unwrap();
-                // Use the qubit currently mapped to target_loc, not the native ancilla ID,
-                // so that map_effect swaps with the correct qubit after prior MOVEs.
-                let anc_qubit = loc_to_qubit.get(&target_loc).copied().unwrap();
+            for dest in free_ancilla_neighbors(ps.location, arch, free_ancilla) {
+                let anc_qubit = loc_to_qubit.get(&dest).copied().unwrap();
                 gates.push(ImplementedGate {
                     gate: Gate {
                         operation: Operation::Move,
@@ -353,7 +391,7 @@ impl GateDef<ScirArchitecture, ScirGateImplementation> for MoveGateDef {
                         id: rng.gen(),
                     },
                     implementation: ScirGateImplementation {
-                        ancillae: { let mut p = path; p.pop(); p },
+                        ancillae: vec![],
                     },
                 });
             }
@@ -547,16 +585,17 @@ fn mapping_heuristic(arch: &ScirArchitecture, circ: &Circuit, map: &QubitMap) ->
     return overlaps as f64;
 }
 
-pub fn scir_solve(c: &Circuit, a: &ScirArchitecture) -> CompilerResult<ScirGateImplementation> {
+pub fn scir_solve(c: &Circuit, a: &ScirArchitecture, use_heuristic: bool) -> CompilerResult<ScirGateImplementation> {
     let registry = default_registry();
     let transitions = |step: &ScirStep| scir_transitions(step, a);
+    let heuristic = if use_heuristic { Some(mapping_heuristic as fn(&ScirArchitecture, &Circuit, &QubitMap) -> f64) } else { None };
     return solve(
         c,
         a,
         &transitions,
         &registry.implement_gate_fn(),
         scir_step_cost,
-        Some(mapping_heuristic),
+        heuristic,
         true,
         &registry.duration_fn(),
         &registry.map_effect_fn(),
@@ -849,6 +888,88 @@ fn build_ancilla_rename_from_native(map: &QubitMap) -> HashMap<Qubit, Qubit> {
     build_ancilla_rename(map, &native_source)
 }
 
+/// Reconciles M_end → M_0 by replaying the chunk's MOVE transitions in reverse temporal
+/// order and reverse direction. Guaranteed correct and cycle-free since the forward moves
+/// are what created M_end from M_0 in the first place.
+fn reconcile_by_reversal(
+    chunk_result: &CompilerResult<ScirGateImplementation>,
+) -> CompilerResult<ScirGateImplementation> {
+    let registry = default_registry();
+    let map_effect_fn = registry.map_effect_fn();
+
+    // Extract (alg_qubit, from_loc, to_loc) for each step where an alg qubit moved.
+    let forward_moves: Vec<(Qubit, Location, Location)> = chunk_result.steps
+        .windows(2)
+        .flat_map(|w| {
+            let (prev, next) = (&w[0], &w[1]);
+            prev.map.iter()
+                .filter(|(q, _)| !q.is_ancilla())
+                .filter_map(|(q, prev_ps)| {
+                    let next_loc = next.map.get(q)?.location;
+                    (prev_ps.location != next_loc).then_some((*q, prev_ps.location, next_loc))
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+
+    let mut current = ScirStep {
+        time: 0,
+        map: chunk_result.steps.last().unwrap().map.clone(),
+        implemented_gates: HashSet::new(),
+        in_progress: HashMap::new(),
+    };
+    let mut steps = vec![current.clone()];
+    let mut transitions_taken: Vec<String> = vec![];
+    let mut cost = 0.0;
+
+    for (alg_q, from_loc, to_loc) in forward_moves.into_iter().rev() {
+        if current.map.get(&alg_q).map(|ps| ps.location) != Some(to_loc) {
+            continue; // already reversed by an earlier step
+        }
+        let anc_q = match current.map.iter()
+            .find(|(_, ps)| ps.location == from_loc)
+            .map(|(q, _)| *q)
+        {
+            Some(q) if q.is_ancilla() => q,
+            _ => continue, // from_loc occupied by an alg qubit; skip
+        };
+        let ig = ImplementedGate {
+            gate: Gate {
+                operation: Operation::Move,
+                qubits: vec![alg_q, anc_q],
+                id: rand::thread_rng().gen(),
+            },
+            implementation: ScirGateImplementation { ancillae: vec![] },
+        };
+        let t = ScirTransition { gate: Some(ig), duration: 2 };
+        transitions_taken.push(t.repr());
+        cost += 2.0; // 1.0 step cost + 1.0 MOVE transition cost
+        current = t.apply(&current);
+        current.apply_completions(&map_effect_fn);
+        steps.push(current.clone());
+        while !current.in_progress.is_empty() {
+            let id_t = ScirTransition { gate: None, duration: 0 };
+            transitions_taken.push(id_t.repr());
+            cost += 1.0; // 1.0 step cost, 0.0 identity transition cost
+            current = id_t.apply(&current);
+            current.apply_completions(&map_effect_fn);
+            steps.push(current.clone());
+        }
+    }
+
+    CompilerResult { steps, transitions: transitions_taken, cost, thread_id: None, elapsed_time: None }
+}
+
+fn random_alg_map(circ: &Circuit, arch: &ScirArchitecture) -> QubitMap {
+    use rand::seq::SliceRandom;
+    let mut rng = rand::thread_rng();
+    arch.alg_qubits
+        .choose_multiple(&mut rng, circ.qubits.len())
+        .zip(circ.qubits.iter())
+        .map(|(loc, q)| (*q, PatchState::default_alg(*loc)))
+        .collect()
+}
+
 /// Solves a circuit in parallel by splitting into `n_chunks` independent sub-circuits.
 ///
 /// All chunks start from the same initial map M_0 (derived by solving chunk 0).
@@ -863,12 +984,8 @@ pub fn scir_solve_chunked(
 ) -> CompilerResult<ScirGateImplementation> {
     let chunks = chunk_circuit(circ, n_chunks);
 
-    // Solve chunk 0 to discover a good initial algorithm-qubit map M_0.
-    let seed_result = scir_solve(&chunks[0], arch);
-    let m0: QubitMap = seed_result.steps[0].map.iter()
-        .filter(|(q, _)| !q.is_ancilla())
-        .map(|(q, ps)| (*q, ps.clone()))
-        .collect();
+    // TODO: solving chunk 0 to find a good M_0 could improve quality here.
+    let m0 = random_alg_map(circ, arch);
 
     let n = chunks.len();
 
@@ -878,7 +995,7 @@ pub fn scir_solve_chunked(
             let mut result = scir_solve_with_map(chunk, arch, &m0);
             drain_in_progress(&mut result);
             let reconcile = if i < n - 1 {
-                Some(reconcile_maps(&result.steps.last().unwrap().map, &m0, arch))
+                Some(reconcile_by_reversal(&result))
             } else {
                 None
             };
@@ -1058,44 +1175,55 @@ pub fn scir_solve_chunked_alternating(
     n_chunks: usize,
 ) -> CompilerResult<ScirGateImplementation> {
     let chunks = chunk_circuit(circ, n_chunks);
-    let seed_result = scir_solve(&chunks[0], arch);
-    let m0: QubitMap = seed_result.steps[0].map.iter()
-        .filter(|(q, _)| !q.is_ancilla())
-        .map(|(q, ps)| (*q, ps.clone()))
-        .collect();
+
+    // TODO: solving chunk 0 to find a good M_0 could improve quality here.
+    let m0 = random_alg_map(circ, arch);
     let n = chunks.len();
 
-    let chunk_results: Vec<CompilerResult<ScirGateImplementation>> = chunks
+    // Wrap in Option so we can take() even chunks while still borrowing odd chunks as refs.
+    let mut chunk_results: Vec<Option<CompilerResult<ScirGateImplementation>>> = chunks
         .par_iter()
         .enumerate()
         .map(|(i, chunk)| {
-            if i % 2 == 0 {
+            Some(if i % 2 == 0 {
                 let mut r = scir_solve_with_map(chunk, arch, &m0);
                 drain_in_progress(&mut r);
                 r
             } else {
-                // reverse_result calls drain_in_progress internally
                 reverse_result(scir_solve_with_map(&chunk.reversed(), arch, &m0))
-            }
+            })
         })
         .collect();
 
-    // Pre-extract odd chunk start maps before chunk_results is consumed below.
+    // Pre-extract odd chunk start maps before the stitching loop.
     let odd_start_maps: Vec<Option<QubitMap>> = chunk_results.iter()
         .enumerate()
-        .map(|(i, r)| (i % 2 == 1).then(|| r.steps[0].map.clone()))
+        .map(|(i, r)| (i % 2 == 1).then(|| r.as_ref().unwrap().steps[0].map.clone()))
         .collect();
 
     let mut sequence: Vec<CompilerResult<ScirGateImplementation>> = Vec::new();
     let mut rename: HashMap<Qubit, Qubit> = HashMap::new();
 
-    for (i, result) in chunk_results.into_iter().enumerate() {
-        let result = rename_result(result, &rename);
+    for i in 0..n {
+        let result = rename_result(chunk_results[i].take().unwrap(), &rename);
         if i + 1 == n {
             sequence.push(result);
         } else if i % 2 == 0 {
+            // Even→odd seam: two-phase reversal — no search, no cycles.
+            // Phase 1: reverse even chunk  →  M_end_even to M_0
+            let phase1 = reconcile_by_reversal(&result);
+            // Phase 2: reverse odd result  →  M_0 to M_start_odd
+            // (odd result goes M_start_odd→M_0, so reversing it goes M_0→M_start_odd)
+            let odd_result = chunk_results[i + 1].as_ref().unwrap();
+            let phase2 = reconcile_by_reversal(odd_result);
+            // Align ancilla IDs at the phase1/phase2 boundary.
+            let inner_rename = build_ancilla_rename(
+                &phase1.steps.last().unwrap().map,
+                &phase2.steps[0].map,
+            );
+            let phase2 = rename_result(phase2, &inner_rename);
+            let rec = combine_results(vec![phase1, phase2]);
             let raw_odd_start = odd_start_maps[i + 1].as_ref().unwrap();
-            let rec = reconcile_maps(&result.steps.last().unwrap().map, raw_odd_start, arch);
             rename = build_ancilla_rename(&rec.steps.last().unwrap().map, raw_odd_start);
             sequence.push(result);
             sequence.push(rec);

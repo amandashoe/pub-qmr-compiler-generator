@@ -6,3 +6,5 @@ members = [
 , "builtin"]
 resolver = "2"
 
+[profile.release]
+debug = true
