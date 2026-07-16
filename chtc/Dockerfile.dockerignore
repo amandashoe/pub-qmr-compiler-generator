@@ -1,0 +1,18 @@
+# Scoped to chtc-scmr/Dockerfile (BuildKit reads <dockerfile>.dockerignore).
+# Build context is the repo root; only the crate source + chtc-scmr's uv files
+# are needed. Exclude everything else, especially the 500M+ target/ dir.
+*
+
+# Rust workspace source needed to build run-scir
+!Cargo.toml
+!Cargo.lock
+!builtin
+!solver
+!generator
+
+# uv files consumed by the uv sync bind-mounts
+!chtc/uv.lock
+!chtc/pyproject.toml
+
+# Re-exclude build artifacts that may live inside the included dirs
+**/target

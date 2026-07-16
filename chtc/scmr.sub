@@ -1,0 +1,24 @@
+universe = docker
+# Image has run-scir prebuilt at /usr/local/bin/run-scir (built from the
+# Dockerfile in this dir). Point this at your pushed tag.
+docker_image = amxu/scmr:2
+
+executable = scmr.sh
+arguments  = "$(Program) $(args) --run_id $(Cluster)-$(ProcId)"
+log    = logs/$(Cluster)-$(ProcId).log
+output = logs/$(Cluster)-$(ProcId).out
+error  = logs/$(Cluster)-$(ProcId).err
+
+should_transfer_files   = YES
+when_to_transfer_output = ON_EXIT_OR_EVICT
+# Only the circuit for this job + the runner. run-scir is already in the image.
+transfer_input_files = ../circuits/$(Program), runner.py
+transfer_output_files = results_$(Program)
+
+# Host machine desired min specs
+request_cpus = 128
+request_memory = 32GB
+request_disk = 5GB
+# requirements= (CpuModel == "AMD EPYC 7763 64-Core Processor")
+
+queue Program, args from scmr.args
