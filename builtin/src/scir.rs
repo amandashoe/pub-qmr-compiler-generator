@@ -170,6 +170,12 @@ pub struct ScirGateImplementation {
 }
 impl GateImplementation for ScirGateImplementation {}
 
+impl ScirGateImplementation {
+    pub fn ancillae(&self) -> &[Location] {
+        &self.ancillae
+    }
+}
+
 pub type ScirStep = Step<ScirGateImplementation>;
 
 #[derive(Debug)]
@@ -585,6 +591,155 @@ fn mapping_heuristic(arch: &ScirArchitecture, circ: &Circuit, map: &QubitMap) ->
     return overlaps as f64;
 }
 
+/// Compresses a CompilerResult by merging adjacent steps whose operations use disjoint
+/// physical locations (and can therefore execute in parallel). Each step in the returned
+/// result corresponds to one parallel time slot; `result.steps.len() - 1` is the parallel
+/// depth and `result.cost` equals that depth.
+pub fn compress_to_parallel_depth(
+    result: &CompilerResult<ScirGateImplementation>,
+) -> CompilerResult<ScirGateImplementation> {
+    let n = result.steps.len();
+    if n <= 1 {
+        return CompilerResult {
+            steps: result.steps.clone(),
+            transitions: vec![],
+            cost: 0.0,
+            thread_id: None,
+            elapsed_time: None,
+        };
+    }
+
+    // Build a flat list of atomic operations in sequential order.
+    // For each original step j we emit (in order):
+    //   1. A gate op  — if step[j] has implemented_gates; uses step[j].map qubit positions
+    //                   and ancilla locations.
+    //   2. A move op  — the transition j→j+1 (for j < n-1); uses source + destination
+    //                   locations of every qubit that moved.
+    //
+    // Keeping gate and move ops as separate entries is the key: if a gate at step[j+1]
+    // uses qubit Q at location B, and move j→j+1 brings Q to B, then both ops touch B
+    // and the disjointness check will keep them in different slots — correctly enforcing
+    // that the gate cannot execute until the enabling move has completed.
+    #[derive(Clone)]
+    enum OpKind { Gate(usize), Move(usize) } // step index for both
+    struct Op { locs: HashSet<Location>, kind: OpKind }
+
+    let mut ops: Vec<Op> = Vec::new();
+    for j in 0..n {
+        let step = &result.steps[j];
+        if !step.implemented_gates.is_empty() {
+            let mut locs = HashSet::new();
+            for ig in &step.implemented_gates {
+                for q in &ig.gate.qubits {
+                    if let Some(ps) = step.map.get(q) { locs.insert(ps.location); }
+                }
+                for &loc in &ig.implementation.ancillae { locs.insert(loc); }
+            }
+            ops.push(Op { locs, kind: OpKind::Gate(j) });
+        }
+        if j < n - 1 {
+            let mut locs = HashSet::new();
+            let next = &result.steps[j + 1];
+            for (q, prev_ps) in &step.map {
+                if next.map.get(q).map(|ps| ps.location) != Some(prev_ps.location) {
+                    locs.insert(prev_ps.location);
+                    if let Some(ps) = next.map.get(q) { locs.insert(ps.location); }
+                }
+            }
+            ops.push(Op { locs, kind: OpKind::Move(j) });
+        }
+    }
+
+    if ops.is_empty() {
+        return CompilerResult {
+            steps: result.steps.clone(),
+            transitions: vec![],
+            cost: 0.0,
+            thread_id: None,
+            elapsed_time: None,
+        };
+    }
+
+    // Greedy adjacent grouping: an op joins the current slot if its locations are
+    // disjoint from every op already in the slot.
+    let mut groups: Vec<(usize, usize)> = vec![]; // (first_op_idx, last_op_idx) inclusive
+    let mut slot_start = 0usize;
+    let mut slot_locs: HashSet<Location> = ops[0].locs.clone();
+
+    for i in 1..ops.len() {
+        if ops[i].locs.is_disjoint(&slot_locs) {
+            slot_locs.extend(&ops[i].locs);
+        } else {
+            groups.push((slot_start, i - 1));
+            slot_start = i;
+            slot_locs = ops[i].locs.clone();
+        }
+    }
+    groups.push((slot_start, ops.len() - 1));
+
+    // Build output: one step per parallel slot plus the initial state.
+    let mut out_steps: Vec<ScirStep> = vec![ScirStep {
+        time: 0,
+        map: result.steps[0].map.clone(),
+        implemented_gates: HashSet::new(),
+        in_progress: HashMap::new(),
+    }];
+    let mut out_transitions: Vec<String> = vec![];
+
+    for (slot_idx, &(op_start, op_end)) in groups.iter().enumerate() {
+        let mut gates: HashSet<ImplementedGate<ScirGateImplementation>> = HashSet::new();
+        let mut last_move_src: Option<usize> = None;
+        let mut move_count = 0usize;
+
+        for op_i in op_start..=op_end {
+            match ops[op_i].kind {
+                OpKind::Gate(j) => { gates.extend(result.steps[j].implemented_gates.iter().cloned()); }
+                OpKind::Move(j) => { last_move_src = Some(j); move_count += 1; }
+            }
+        }
+
+        // End map: after all moves in the slot are applied simultaneously.
+        // Since moves are non-conflicting, this equals the map after the last move's
+        // source step + 1. If the slot contains no moves (gate-only slot), the map
+        // is unchanged from the previous slot.
+        let end_map = match last_move_src {
+            Some(j) => result.steps[j + 1].map.clone(),
+            None    => out_steps.last().unwrap().map.clone(),
+        };
+
+        out_transitions.push(format!("parallel({})", move_count));
+        out_steps.push(ScirStep {
+            time: slot_idx + 1,
+            map: end_map,
+            implemented_gates: gates,
+            in_progress: HashMap::new(),
+        });
+    }
+
+    // Compute total physical time as sum of slot durations.
+    // Each slot's duration = max duration of any op it contains:
+    //   - Gate ops (CX/T): duration 4
+    //   - Move ops (non-identity): duration 2
+    //   - Move ops (identity, empty locs): duration 0
+    let total_time: usize = groups.iter().map(|&(op_start, op_end)| {
+        (op_start..=op_end)
+            .map(|i| match ops[i].kind {
+                OpKind::Gate(_) => 4usize,
+                OpKind::Move(_) => if ops[i].locs.is_empty() { 0 } else { 2 },
+            })
+            .max()
+            .unwrap_or(0)
+    }).sum();
+    let depth = total_time as f64;
+    CompilerResult {
+        steps: out_steps,
+        transitions: out_transitions,
+        cost: depth,
+        thread_id: None,
+        elapsed_time: None,
+    }
+}
+
 pub fn scir_solve(c: &Circuit, a: &ScirArchitecture, use_heuristic: bool) -> CompilerResult<ScirGateImplementation> {
     let registry = default_registry();
     let transitions = |step: &ScirStep| scir_transitions(step, a);
@@ -648,7 +803,7 @@ pub fn scir_solve_with_map(c: &Circuit, a: &ScirArchitecture, map: &QubitMap) ->
         &transitions,
         &implement_gate,
         scir_step_cost,
-        true,
+        false,
         &duration_fn,
         &map_effect_fn,
     )
@@ -673,6 +828,7 @@ pub fn reconcile_maps(
 
     let mut steps = vec![current.clone()];
     let mut transitions_taken: Vec<String> = vec![];
+    let mut cost = 0.0;
 
     loop {
         let all_done = to.iter()
@@ -685,51 +841,50 @@ pub fn reconcile_maps(
         // Use scir_transitions so every chosen repr is guaranteed valid for the checker.
         let candidates = scir_transitions(&current, arch);
 
-        // Among all MOVEs in candidates that affect a misplaced algorithm qubit, pick the
-        // one whose landing location is closest (on the raw architecture graph) to that
-        // qubit's target. This makes progress even when the target is temporarily blocked
-        // by another algorithm qubit that hasn't been reconciled yet.
-        let mut best: Option<(ScirTransition, usize)> = None;
+        // Pick the MOVE for a misplaced qubit with minimum distance delta. Never take
+        // identity while qubits are misplaced: when no improving move exists we still take
+        // the least-bad one, otherwise qubits that block each other deadlock forever.
+        let mut best: Option<(ScirTransition, i64)> = None;
         for (q, target_ps) in to.iter().filter(|(q, _)| !q.is_ancilla()) {
-            if current.map.get(q).map(|ps| ps.location) == Some(target_ps.location) {
-                continue;
-            }
+            let cur_loc = match current.map.get(q) {
+                Some(ps) => ps.location,
+                None => continue,
+            };
+            if cur_loc == target_ps.location { continue; }
             for t in &candidates {
                 if let Some(ig) = &t.gate {
                     if ig.gate.qubits[0] != *q { continue; }
                     let dest = current.map[&ig.gate.qubits[1]].location;
-                    let dist = shortest_path(arch, vec![dest], vec![target_ps.location], vec![])
-                        .map(|p| p.len().saturating_sub(1))
-                        .unwrap_or(usize::MAX);
-                    if best.as_ref().map_or(true, |&(_, d)| dist < d) {
-                        best = Some((ScirTransition {
-                            gate: Some(ig.clone()),
-                            duration: t.duration,
-                        }, dist));
+                    let delta = graph_dist(arch, dest, target_ps.location) as i64
+                        - graph_dist(arch, cur_loc, target_ps.location) as i64;
+                    if best.as_ref().map_or(true, |&(_, d)| delta < d) {
+                        best = Some((ScirTransition { gate: Some(ig.clone()), duration: t.duration }, delta));
                     }
                 }
             }
         }
-        let chosen = best.map(|(t, _)| t);
 
-        match chosen {
-            Some(t) => {
+        match best {
+            Some((t, _)) => {
                 transitions_taken.push(t.repr());
+                cost += 2.0;
                 current = t.apply(&current);
                 current.apply_completions(&map_effect_fn);
                 steps.push(current.clone());
-                // Drain in_progress with identity transitions.
                 while !current.in_progress.is_empty() {
                     let id_t = ScirTransition { gate: None, duration: 0 };
                     transitions_taken.push(id_t.repr());
+                    cost += 1.0;
                     current = id_t.apply(&current);
                     current.apply_completions(&map_effect_fn);
                     steps.push(current.clone());
                 }
             }
             None => {
+                // No moves at all — all misplaced qubits are surrounded by algorithm qubits.
                 let id_t = ScirTransition { gate: None, duration: 0 };
                 transitions_taken.push(id_t.repr());
+                cost += 1.0;
                 current = id_t.apply(&current);
                 current.apply_completions(&map_effect_fn);
                 steps.push(current.clone());
@@ -738,13 +893,13 @@ pub fn reconcile_maps(
 
     }
 
-    CompilerResult {
+    compress_reconcile_result(CompilerResult {
         steps,
         transitions: transitions_taken,
-        cost: 0.0,
+        cost,
         thread_id: None,
         elapsed_time: None,
-    }
+    })
 }
 
 /// Adjusts all time values in a CompilerResult by `offset`.
@@ -889,6 +1044,370 @@ fn build_ancilla_rename_from_native(map: &QubitMap) -> HashMap<Qubit, Qubit> {
 }
 
 /// Reconciles M_end → M_0 by replaying the chunk's MOVE transitions in reverse temporal
+/// Which reconciliation strategy to use between chunks.
+#[derive(Clone, Copy, Debug)]
+pub enum ReconcileStrategy {
+    /// Replay the chunk's MOVE transitions in reverse order (fast, cycle-free).
+    Reversal,
+    /// Like Reversal but cancels loops in each qubit's trajectory first, so only the net
+    /// displacement is reversed rather than every intermediate hop.
+    ReversalCompressed,
+    /// Greedy nearest-neighbor: pick the MOVE that brings the moved qubit closest to its target.
+    Maps,
+    /// SABRE-style: score each MOVE by the total reduction in Σ dist(q, target) across all
+    /// misplaced qubits, with per-qubit decay to avoid one qubit monopolising moves.
+    Sabre,
+}
+
+/// Dispatch to the chosen reconciliation strategy.
+fn do_reconcile(
+    strategy: ReconcileStrategy,
+    result: &CompilerResult<ScirGateImplementation>,
+    target_map: &QubitMap,
+    arch: &ScirArchitecture,
+) -> CompilerResult<ScirGateImplementation> {
+    match strategy {
+        ReconcileStrategy::Reversal => reconcile_by_reversal(result),
+        ReconcileStrategy::ReversalCompressed => reconcile_by_reversal_compressed(result),
+        ReconcileStrategy::Maps => {
+            let end_map = &result.steps.last().unwrap().map;
+            reconcile_maps(end_map, target_map, arch)
+        }
+        ReconcileStrategy::Sabre => {
+            let end_map = &result.steps.last().unwrap().map;
+            reconcile_sabre(end_map, target_map, arch)
+        }
+    }
+}
+
+/// Graph distance between two locations (unblocked shortest path length in hops).
+fn graph_dist(arch: &ScirArchitecture, from: Location, to: Location) -> usize {
+    shortest_path(arch, vec![from], vec![to], vec![])
+        .map(|p| p.len().saturating_sub(1))
+        .unwrap_or(usize::MAX / 2)
+}
+
+/// SABRE-style reconciliation. Scores each candidate MOVE by how much it reduces
+/// Σ dist(q_current, q_target) across all misplaced qubits, with per-qubit decay
+/// to prevent one qubit monopolising all moves.
+fn reconcile_sabre(
+    from: &QubitMap,
+    to: &QubitMap,
+    arch: &ScirArchitecture,
+) -> CompilerResult<ScirGateImplementation> {
+    let registry = default_registry();
+    let map_effect_fn = registry.map_effect_fn();
+
+    let mut current = ScirStep {
+        time: 0,
+        map: from.clone(),
+        implemented_gates: HashSet::new(),
+        in_progress: HashMap::new(),
+    };
+    let mut steps = vec![current.clone()];
+    let mut transitions_taken: Vec<String> = vec![];
+    let mut cost = 0.0;
+
+    let targets: HashMap<Qubit, Location> = to.iter()
+        .filter(|(q, _)| !q.is_ancilla())
+        .map(|(q, ps)| (*q, ps.location))
+        .collect();
+
+    // Per-qubit decay: recently-moved qubits get penalised so others get a turn.
+    let mut decay: HashMap<Qubit, f64> = HashMap::new();
+
+    loop {
+        let misplaced: Vec<Qubit> = targets.iter()
+            .filter(|(q, &tgt)| current.map.get(q).map(|ps| ps.location) != Some(tgt))
+            .map(|(q, _)| *q)
+            .collect();
+
+        if misplaced.is_empty() { break; }
+
+        let n_misplaced = misplaced.len() as f64;
+        let candidates = scir_transitions(&current, arch);
+
+        // Score each MOVE: ΔH / n_misplaced + decay[q]
+        // ΔH = change in total distance caused by moving q to dest.
+        // Additive decay (not multiplicative): a heavily-moved qubit pays a fixed penalty
+        // rather than having its delta amplified. With multiplicative decay, an improving
+        // move (negative delta) gets MORE negative as decay grows, so it permanently wins
+        // — causing oscillation. Additive decay lets other qubits' improving moves overtake
+        // a penalised qubit, which changes the configuration and breaks the deadlock.
+        let mut best: Option<(ScirTransition, f64)> = None;
+        for t in &candidates {
+            if let Some(ig) = &t.gate {
+                let q = ig.gate.qubits[0];
+                if !targets.contains_key(&q) { continue; }
+                let q_loc = current.map[&q].location;
+                let dest   = current.map[&ig.gate.qubits[1]].location;
+                let tgt    = targets[&q];
+
+                let delta_h = (graph_dist(arch, dest, tgt) as f64
+                    - graph_dist(arch, q_loc, tgt) as f64)
+                    / n_misplaced;
+                let score = delta_h + decay.get(&q).copied().unwrap_or(0.0);
+
+                if best.as_ref().map_or(true, |&(_, s)| score < s) {
+                    best = Some((ScirTransition { gate: Some(ig.clone()), duration: t.duration }, score));
+                }
+            }
+        }
+
+        match best {
+            Some((t, _)) => {
+                let ig = t.gate.as_ref().unwrap();
+                let moved_q = ig.gate.qubits[0];
+                // Increment decay for the moved qubit; halve all others.
+                for (q, d) in decay.iter_mut() {
+                    if *q == moved_q { *d += 1.0; } else { *d *= 0.5; }
+                }
+                decay.entry(moved_q).or_insert(1.0);
+                transitions_taken.push(t.repr());
+                cost += 2.0;
+                current = t.apply(&current);
+                current.apply_completions(&map_effect_fn);
+                steps.push(current.clone());
+                while !current.in_progress.is_empty() {
+                    let id_t = ScirTransition { gate: None, duration: 0 };
+                    transitions_taken.push(id_t.repr());
+                    cost += 1.0;
+                    current = id_t.apply(&current);
+                    current.apply_completions(&map_effect_fn);
+                    steps.push(current.clone());
+                }
+            }
+            None => {
+                // No moves at all (e.g. all misplaced qubits have no adjacent ancilla).
+                let id_t = ScirTransition { gate: None, duration: 0 };
+                transitions_taken.push(id_t.repr());
+                cost += 1.0;
+                current = id_t.apply(&current);
+                current.apply_completions(&map_effect_fn);
+                steps.push(current.clone());
+            }
+        }
+    }
+
+    compress_reconcile_result(CompilerResult { steps, transitions: transitions_taken, cost, thread_id: None, elapsed_time: None })
+}
+
+/// Like `reconcile_by_reversal` but first compresses each qubit's move sequence by cancelling
+/// loops — positions that were visited and then returned to. Only the net displacement of
+/// each qubit is reversed, skipping intermediate oscillations.
+fn reconcile_by_reversal_compressed(
+    chunk_result: &CompilerResult<ScirGateImplementation>,
+) -> CompilerResult<ScirGateImplementation> {
+    let registry = default_registry();
+    let map_effect_fn = registry.map_effect_fn();
+
+    let forward_moves: Vec<(Qubit, Location, Location)> = chunk_result.steps
+        .windows(2)
+        .flat_map(|w| {
+            let (prev, next) = (&w[0], &w[1]);
+            prev.map.iter()
+                .filter(|(q, _)| !q.is_ancilla())
+                .filter_map(|(q, prev_ps)| {
+                    let next_loc = next.map.get(q)?.location;
+                    (prev_ps.location != next_loc).then_some((*q, prev_ps.location, next_loc))
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+
+    // For each qubit, compress its move sequence by cancelling loops.
+    // pos_stack[i] = qubit position after i canonical moves.
+    // index_stack[i] = index into forward_moves of the move that brought us to pos_stack[i+1].
+    // Invariant: all positions in pos_stack are distinct.
+    let mut canonical_indices: HashSet<usize> = HashSet::new();
+    let mut moves_by_qubit: HashMap<Qubit, Vec<usize>> = HashMap::new();
+    for (i, (q, _, _)) in forward_moves.iter().enumerate() {
+        moves_by_qubit.entry(*q).or_default().push(i);
+    }
+
+    for (_q, indices) in &moves_by_qubit {
+        let mut pos_stack: Vec<Location> = Vec::new();
+        let mut index_stack: Vec<usize> = Vec::new();
+
+        if let Some(&first) = indices.first() {
+            pos_stack.push(forward_moves[first].1); // initial from_loc
+        }
+
+        for &idx in indices {
+            let to = forward_moves[idx].2;
+            if let Some(loop_pos) = pos_stack.iter().position(|&p| p == to) {
+                // Revisiting a prior position — cancel everything back to it.
+                let cancelled: Vec<usize> = index_stack.drain(loop_pos..).collect();
+                pos_stack.truncate(loop_pos + 1);
+                for ci in cancelled {
+                    canonical_indices.remove(&ci);
+                }
+                // The current move is also cancelled (it returns us to loop_pos, not a new place).
+            } else {
+                pos_stack.push(to);
+                index_stack.push(idx);
+                canonical_indices.insert(idx);
+            }
+        }
+    }
+
+    // Compressed forward moves in original order, for clean reversal.
+    let compressed: Vec<(Qubit, Location, Location)> = forward_moves.iter()
+        .enumerate()
+        .filter(|(i, _)| canonical_indices.contains(i))
+        .map(|(_, &m)| m)
+        .collect();
+
+    let mut current = ScirStep {
+        time: 0,
+        map: chunk_result.steps.last().unwrap().map.clone(),
+        implemented_gates: HashSet::new(),
+        in_progress: HashMap::new(),
+    };
+    let mut steps = vec![current.clone()];
+    let mut transitions_taken: Vec<String> = vec![];
+    let mut cost = 0.0;
+
+    for (alg_q, from_loc, to_loc) in compressed.into_iter().rev() {
+        if current.map.get(&alg_q).map(|ps| ps.location) != Some(to_loc) {
+            continue;
+        }
+        let anc_q = match current.map.iter()
+            .find(|(_, ps)| ps.location == from_loc)
+            .map(|(q, _)| *q)
+        {
+            Some(q) if q.is_ancilla() => q,
+            _ => continue,
+        };
+        let ig = ImplementedGate {
+            gate: Gate {
+                operation: Operation::Move,
+                qubits: vec![alg_q, anc_q],
+                id: rand::thread_rng().gen(),
+            },
+            implementation: ScirGateImplementation { ancillae: vec![] },
+        };
+        let t = ScirTransition { gate: Some(ig), duration: 2 };
+        transitions_taken.push(t.repr());
+        cost += 2.0;
+        current = t.apply(&current);
+        current.apply_completions(&map_effect_fn);
+        steps.push(current.clone());
+        while !current.in_progress.is_empty() {
+            let id_t = ScirTransition { gate: None, duration: 0 };
+            transitions_taken.push(id_t.repr());
+            cost += 1.0;
+            current = id_t.apply(&current);
+            current.apply_completions(&map_effect_fn);
+            steps.push(current.clone());
+        }
+    }
+
+    CompilerResult { steps, transitions: transitions_taken, cost, thread_id: None, elapsed_time: None }
+}
+
+/// Post-process any reconciliation result by cancelling loops in each qubit's trajectory.
+/// If a qubit visited position P, wandered elsewhere, then returned to P, all intermediate
+/// hops are stripped — only the net displacement moves remain. This removes oscillation
+/// overhead introduced by search-based reconciliation.
+fn compress_reconcile_result(
+    result: CompilerResult<ScirGateImplementation>,
+) -> CompilerResult<ScirGateImplementation> {
+    let registry = default_registry();
+    let map_effect_fn = registry.map_effect_fn();
+
+    let moves: Vec<(Qubit, Location, Location)> = result.steps
+        .windows(2)
+        .flat_map(|w| {
+            let (prev, next) = (&w[0], &w[1]);
+            prev.map.iter()
+                .filter(|(q, _)| !q.is_ancilla())
+                .filter_map(|(q, prev_ps)| {
+                    let next_loc = next.map.get(q)?.location;
+                    (prev_ps.location != next_loc).then_some((*q, prev_ps.location, next_loc))
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+
+    // Loop cancellation: same algorithm as reconcile_by_reversal_compressed.
+    let mut canonical_indices: HashSet<usize> = HashSet::new();
+    let mut moves_by_qubit: HashMap<Qubit, Vec<usize>> = HashMap::new();
+    for (i, (q, _, _)) in moves.iter().enumerate() {
+        moves_by_qubit.entry(*q).or_default().push(i);
+    }
+    for (_q, indices) in &moves_by_qubit {
+        let mut pos_stack: Vec<Location> = Vec::new();
+        let mut index_stack: Vec<usize> = Vec::new();
+        if let Some(&first) = indices.first() {
+            pos_stack.push(moves[first].1);
+        }
+        for &idx in indices {
+            let to = moves[idx].2;
+            if let Some(loop_pos) = pos_stack.iter().position(|&p| p == to) {
+                let cancelled: Vec<usize> = index_stack.drain(loop_pos..).collect();
+                pos_stack.truncate(loop_pos + 1);
+                for ci in cancelled {
+                    canonical_indices.remove(&ci);
+                }
+            } else {
+                pos_stack.push(to);
+                index_stack.push(idx);
+                canonical_indices.insert(idx);
+            }
+        }
+    }
+
+    // Replay canonical moves in forward order from the initial state.
+    let mut current = ScirStep {
+        time: 0,
+        map: result.steps[0].map.clone(),
+        implemented_gates: HashSet::new(),
+        in_progress: HashMap::new(),
+    };
+    let mut steps = vec![current.clone()];
+    let mut transitions_taken: Vec<String> = vec![];
+    let mut cost = 0.0;
+
+    for (alg_q, _, to_loc) in moves.iter()
+        .enumerate()
+        .filter(|(i, _)| canonical_indices.contains(i))
+        .map(|(_, m)| m)
+    {
+        let anc_q = match current.map.iter()
+            .find(|(_, ps)| ps.location == *to_loc)
+            .map(|(q, _)| *q)
+        {
+            Some(q) if q.is_ancilla() => q,
+            _ => continue,
+        };
+        let ig = ImplementedGate {
+            gate: Gate {
+                operation: Operation::Move,
+                qubits: vec![*alg_q, anc_q],
+                id: rand::thread_rng().gen(),
+            },
+            implementation: ScirGateImplementation { ancillae: vec![] },
+        };
+        let t = ScirTransition { gate: Some(ig), duration: 2 };
+        transitions_taken.push(t.repr());
+        cost += 2.0;
+        current = t.apply(&current);
+        current.apply_completions(&map_effect_fn);
+        steps.push(current.clone());
+        while !current.in_progress.is_empty() {
+            let id_t = ScirTransition { gate: None, duration: 0 };
+            transitions_taken.push(id_t.repr());
+            cost += 1.0;
+            current = id_t.apply(&current);
+            current.apply_completions(&map_effect_fn);
+            steps.push(current.clone());
+        }
+    }
+
+    CompilerResult { steps, transitions: transitions_taken, cost, thread_id: None, elapsed_time: None }
+}
+
 /// order and reverse direction. Guaranteed correct and cycle-free since the forward moves
 /// are what created M_end from M_0 in the first place.
 fn reconcile_by_reversal(
@@ -970,6 +1489,18 @@ fn random_alg_map(circ: &Circuit, arch: &ScirArchitecture) -> QubitMap {
         .collect()
 }
 
+/// Generate an initial algorithm-qubit map from a fixed seed (reproducible).
+pub fn scir_random_map(circ: &Circuit, arch: &ScirArchitecture, seed: u64) -> QubitMap {
+    use rand::SeedableRng;
+    use rand::seq::SliceRandom;
+    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+    arch.alg_qubits
+        .choose_multiple(&mut rng, circ.qubits.len())
+        .zip(circ.qubits.iter())
+        .map(|(loc, q)| (*q, PatchState::default_alg(*loc)))
+        .collect()
+}
+
 /// Solves a circuit in parallel by splitting into `n_chunks` independent sub-circuits.
 ///
 /// All chunks start from the same initial map M_0 (derived by solving chunk 0).
@@ -981,11 +1512,20 @@ pub fn scir_solve_chunked(
     circ: &Circuit,
     arch: &ScirArchitecture,
     n_chunks: usize,
+    reconcile: ReconcileStrategy,
+) -> CompilerResult<ScirGateImplementation> {
+    let m0 = random_alg_map(circ, arch);
+    scir_solve_chunked_with_map(circ, arch, n_chunks, reconcile, m0)
+}
+
+pub fn scir_solve_chunked_with_map(
+    circ: &Circuit,
+    arch: &ScirArchitecture,
+    n_chunks: usize,
+    reconcile: ReconcileStrategy,
+    m0: QubitMap,
 ) -> CompilerResult<ScirGateImplementation> {
     let chunks = chunk_circuit(circ, n_chunks);
-
-    // TODO: solving chunk 0 to find a good M_0 could improve quality here.
-    let m0 = random_alg_map(circ, arch);
 
     let n = chunks.len();
 
@@ -994,12 +1534,12 @@ pub fn scir_solve_chunked(
         chunks.par_iter().enumerate().map(|(i, chunk)| {
             let mut result = scir_solve_with_map(chunk, arch, &m0);
             drain_in_progress(&mut result);
-            let reconcile = if i < n - 1 {
-                Some(reconcile_by_reversal(&result))
+            let rec = if i < n - 1 {
+                Some(do_reconcile(reconcile, &result, &m0, arch))
             } else {
                 None
             };
-            (result, reconcile)
+            (result, rec)
         }).collect();
 
     // Flatten, renaming ancilla IDs at each chunk boundary so the stitched maps are
@@ -1173,11 +1713,20 @@ pub fn scir_solve_chunked_alternating(
     circ: &Circuit,
     arch: &ScirArchitecture,
     n_chunks: usize,
+    reconcile: ReconcileStrategy,
+) -> CompilerResult<ScirGateImplementation> {
+    let m0 = random_alg_map(circ, arch);
+    scir_solve_chunked_alternating_with_map(circ, arch, n_chunks, reconcile, m0)
+}
+
+pub fn scir_solve_chunked_alternating_with_map(
+    circ: &Circuit,
+    arch: &ScirArchitecture,
+    n_chunks: usize,
+    reconcile: ReconcileStrategy,
+    m0: QubitMap,
 ) -> CompilerResult<ScirGateImplementation> {
     let chunks = chunk_circuit(circ, n_chunks);
-
-    // TODO: solving chunk 0 to find a good M_0 could improve quality here.
-    let m0 = random_alg_map(circ, arch);
     let n = chunks.len();
 
     // Wrap in Option so we can take() even chunks while still borrowing odd chunks as refs.
@@ -1209,21 +1758,35 @@ pub fn scir_solve_chunked_alternating(
         if i + 1 == n {
             sequence.push(result);
         } else if i % 2 == 0 {
-            // Even→odd seam: two-phase reversal — no search, no cycles.
-            // Phase 1: reverse even chunk  →  M_end_even to M_0
-            let phase1 = reconcile_by_reversal(&result);
-            // Phase 2: reverse odd result  →  M_0 to M_start_odd
-            // (odd result goes M_start_odd→M_0, so reversing it goes M_0→M_start_odd)
-            let odd_result = chunk_results[i + 1].as_ref().unwrap();
-            let phase2 = reconcile_by_reversal(odd_result);
-            // Align ancilla IDs at the phase1/phase2 boundary.
-            let inner_rename = build_ancilla_rename(
-                &phase1.steps.last().unwrap().map,
-                &phase2.steps[0].map,
-            );
-            let phase2 = rename_result(phase2, &inner_rename);
-            let rec = combine_results(vec![phase1, phase2]);
             let raw_odd_start = odd_start_maps[i + 1].as_ref().unwrap();
+            let rec = match reconcile {
+                ReconcileStrategy::Reversal | ReconcileStrategy::ReversalCompressed => {
+                    let odd_result = chunk_results[i + 1].as_ref().unwrap();
+                    let (phase1, phase2) = match reconcile {
+                        ReconcileStrategy::ReversalCompressed => (
+                            reconcile_by_reversal_compressed(&result),
+                            reconcile_by_reversal_compressed(odd_result),
+                        ),
+                        _ => (
+                            reconcile_by_reversal(&result),
+                            reconcile_by_reversal(odd_result),
+                        ),
+                    };
+                    let inner_rename = build_ancilla_rename(
+                        &phase1.steps.last().unwrap().map,
+                        &phase2.steps[0].map,
+                    );
+                    combine_results(vec![phase1, rename_result(phase2, &inner_rename)])
+                }
+                ReconcileStrategy::Maps => {
+                    let end_map = &result.steps.last().unwrap().map;
+                    reconcile_maps(end_map, raw_odd_start, arch)
+                }
+                ReconcileStrategy::Sabre => {
+                    let end_map = &result.steps.last().unwrap().map;
+                    reconcile_sabre(end_map, raw_odd_start, arch)
+                }
+            };
             rename = build_ancilla_rename(&rec.steps.last().unwrap().map, raw_odd_start);
             sequence.push(result);
             sequence.push(rec);

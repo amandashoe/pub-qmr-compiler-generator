@@ -169,7 +169,7 @@ fn check_map_transition<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scir::{compact_layout, default_registry, scir_solve, scir_transitions, test_compact};
+    use crate::scir::{compact_layout, default_registry, scir_solve, scir_transitions, test_compact, ReconcileStrategy};
     use solver::utils::extract_scmr_gates;
 
     #[test]
@@ -193,7 +193,7 @@ mod tests {
         use crate::scir::{scir_solve_chunked_alternating, scir_transitions};
         let circ = extract_scmr_gates("../demo/3_17_13.qasm");
         let arch = test_compact(circ.qubits.len());
-        let result = scir_solve_chunked_alternating(&circ, &arch, 4);
+        let result = scir_solve_chunked_alternating(&circ, &arch, 4, ReconcileStrategy::Reversal);
         // serde_json::to_writer(std::io::stdout(), &result).unwrap();
         assert!(!result.steps.is_empty(), "alternating result should have steps");
         let all_implemented: std::collections::HashSet<usize> = result.steps.iter()
@@ -216,7 +216,7 @@ mod tests {
         use crate::scir::{scir_solve_chunked, scir_transitions};
         let circ = extract_scmr_gates("../demo/3_17_13.qasm");
         let arch = test_compact(circ.qubits.len());
-        let result = scir_solve_chunked(&circ, &arch, 3);
+        let result = scir_solve_chunked(&circ, &arch, 3, ReconcileStrategy::Reversal);
         // serde_json::to_writer(std::io::stdout(), &result).unwrap();
         assert!(!result.steps.is_empty(), "chunked result should have steps");
         // All circuit gates must appear in implemented_gates across all steps.
@@ -233,5 +233,229 @@ mod tests {
             Ok(()) => {}
             Err(errors) => panic!("checker found {} error(s): {:?}", errors.len(), errors),
         }
+    }
+
+    /// Compute the location footprint of a gate op (at original step j) or move op
+    /// (transition j → j+1), mirroring the flat-op logic in `compress_to_parallel_depth`.
+    fn gate_op_locations(
+        result: &CompilerResult<ScirGateImplementation>,
+        step_idx: usize,
+    ) -> std::collections::HashSet<solver::structures::Location> {
+        use std::collections::HashSet;
+        let mut locs = HashSet::new();
+        let step = &result.steps[step_idx];
+        for ig in &step.implemented_gates {
+            for q in &ig.gate.qubits {
+                if let Some(ps) = step.map.get(q) { locs.insert(ps.location); }
+            }
+            for &loc in ig.implementation.ancillae() { locs.insert(loc); }
+        }
+        locs
+    }
+
+    fn move_op_locations(
+        result: &CompilerResult<ScirGateImplementation>,
+        src_step: usize,
+    ) -> std::collections::HashSet<solver::structures::Location> {
+        use std::collections::HashSet;
+        let mut locs = HashSet::new();
+        let (prev, next) = (&result.steps[src_step], &result.steps[src_step + 1]);
+        for (q, prev_ps) in &prev.map {
+            if next.map.get(q).map(|ps| ps.location) != Some(prev_ps.location) {
+                locs.insert(prev_ps.location);
+                if let Some(ps) = next.map.get(q) { locs.insert(ps.location); }
+            }
+        }
+        locs
+    }
+
+    /// Build the same flat op list that `compress_to_parallel_depth` uses:
+    /// for each original step j, emit a gate op (if any gates) then a move op (if j < n-1).
+    /// Returns (op_locs, is_move, step_idx) for each op.
+    fn build_op_list(
+        result: &CompilerResult<ScirGateImplementation>,
+    ) -> Vec<(std::collections::HashSet<solver::structures::Location>, bool, usize)> {
+        let n = result.steps.len();
+        let mut ops = Vec::new();
+        for j in 0..n {
+            if !result.steps[j].implemented_gates.is_empty() {
+                ops.push((gate_op_locations(result, j), false, j));
+            }
+            if j < n - 1 {
+                ops.push((move_op_locations(result, j), true, j));
+            }
+        }
+        ops
+    }
+
+    /// Verify that every parallel slot in `compressed`:
+    /// 1. All ops (gate and move) within the slot have pairwise disjoint location sets.
+    /// 2. The slot's move count matches the "parallel(N)" label.
+    /// 3. Each move op is individually valid (via check_result on a 2-step sub-result).
+    /// 4. The slot's end map matches the original.
+    fn assert_slots_non_conflicting(
+        original: &CompilerResult<ScirGateImplementation>,
+        compressed: &CompilerResult<ScirGateImplementation>,
+        arch: &crate::scir::ScirArchitecture,
+    ) {
+        use std::collections::HashSet;
+        use crate::scir::{default_registry, scir_transitions};
+        use solver::structures::Location;
+        let registry = default_registry();
+        let transitions_fn = |step: &_| scir_transitions(step, arch);
+
+        let ops = build_op_list(original);
+
+        // Re-run the same greedy grouping as compress_to_parallel_depth so we get
+        // exact slot boundaries (including which gate ops fall in which slot).
+        let mut slot_ranges: Vec<(usize, usize)> = vec![]; // (first_op_idx, last_op_idx)
+        if !ops.is_empty() {
+            let mut slot_start = 0usize;
+            let mut slot_locs: HashSet<Location> = ops[0].0.clone();
+            for i in 1..ops.len() {
+                if ops[i].0.is_disjoint(&slot_locs) {
+                    slot_locs.extend(&ops[i].0);
+                } else {
+                    slot_ranges.push((slot_start, i - 1));
+                    slot_start = i;
+                    slot_locs = ops[i].0.clone();
+                }
+            }
+            slot_ranges.push((slot_start, ops.len() - 1));
+        }
+
+        assert_eq!(
+            slot_ranges.len(), compressed.transitions.len(),
+            "number of slots from re-grouping ({}) differs from compressed transitions ({})",
+            slot_ranges.len(), compressed.transitions.len()
+        );
+
+        for (slot, &(op_start, op_end)) in slot_ranges.iter().enumerate() {
+            let slot_ops = &ops[op_start..=op_end];
+
+            // Check 1: pairwise disjointness of all ops in the slot.
+            for a in 0..slot_ops.len() {
+                for b in (a + 1)..slot_ops.len() {
+                    assert!(
+                        slot_ops[a].0.is_disjoint(&slot_ops[b].0),
+                        "slot {} has conflicting ops {} (is_move={}, step={}) and \
+                         {} (is_move={}, step={}): overlap={:?}",
+                        slot,
+                        op_start + a, slot_ops[a].1, slot_ops[a].2,
+                        op_start + b, slot_ops[b].1, slot_ops[b].2,
+                        slot_ops[a].0.intersection(&slot_ops[b].0).collect::<Vec<_>>()
+                    );
+                }
+            }
+
+            // Check 2: move count matches the "parallel(N)" label.
+            let move_count = slot_ops.iter().filter(|o| o.1).count();
+            let label_count: usize = compressed.transitions[slot]
+                .trim_start_matches("parallel(")
+                .trim_end_matches(')')
+                .parse()
+                .expect("transition label should be 'parallel(N)'");
+            assert_eq!(move_count, label_count,
+                "slot {} move count {} != label parallel({})", slot, move_count, label_count);
+
+            // Check 3: each move op is individually valid via check_result.
+            for op in slot_ops.iter().filter(|o| o.1) {
+                let src = op.2;
+                let move_result = CompilerResult {
+                    steps: original.steps[src..=src + 1].to_vec(),
+                    transitions: original.transitions[src..src + 1].to_vec(),
+                    cost: 0.0,
+                    thread_id: None,
+                    elapsed_time: None,
+                };
+                match check_result(&move_result, arch, &registry, &transitions_fn) {
+                    Ok(()) => {}
+                    Err(errors) => panic!(
+                        "slot {} move op at transition {} failed check: {:?}",
+                        slot, src, errors
+                    ),
+                }
+            }
+
+            // Check 4: compressed slot end map matches original.
+            let last_move_src = slot_ops.iter().filter(|o| o.1).map(|o| o.2).max();
+            let expected_end_map = match last_move_src {
+                Some(j) => &original.steps[j + 1].map,
+                None    => &compressed.steps[slot].map,
+            };
+            assert_eq!(
+                &compressed.steps[slot + 1].map, expected_end_map,
+                "slot {} end map does not match original", slot
+            );
+        }
+    }
+
+    #[test]
+    fn depth_compress_preserves_correctness() {
+        use crate::scir::{compress_to_parallel_depth, scir_solve};
+        let circ = extract_scmr_gates("../demo/3_17_13.qasm");
+        let arch = compact_layout(circ.qubits.len());
+        let result = scir_solve(&circ, &arch, false);
+        let compressed = compress_to_parallel_depth(&result);
+
+        let depth = compressed.steps.len().saturating_sub(1);
+        assert!(depth > 0, "depth should be positive");
+        assert!(depth <= result.steps.len().saturating_sub(1),
+            "parallel depth {} should not exceed sequential step count {}", depth, result.steps.len() - 1);
+        // Cost is now total physical time (sum of slot durations): each slot contributes
+        // 2 (move-only) or 4 (gate), so cost is in [2*depth, 4*depth].
+        assert!(compressed.cost as usize >= 2 * depth && compressed.cost as usize <= 4 * depth,
+            "cost {} not in expected range [{}, {}]", compressed.cost, 2 * depth, 4 * depth);
+        assert_eq!(compressed.transitions.len(), depth, "transitions.len() should equal depth");
+
+        // Each slot must only merge non-conflicting transitions.
+        assert_slots_non_conflicting(&result, &compressed, &arch);
+
+        // All gates must be present in the compressed result.
+        let all_implemented: std::collections::HashSet<usize> = compressed.steps.iter()
+            .flat_map(|s| s.implemented_gates.iter().map(|ig| ig.gate.id))
+            .collect();
+        for gate in &circ.gates {
+            assert!(all_implemented.contains(&gate.id),
+                "gate {} missing from compressed result", gate.id);
+        }
+
+        // Final map must match.
+        assert_eq!(
+            result.steps.last().unwrap().map,
+            compressed.steps.last().unwrap().map,
+            "compressed final map should match original"
+        );
+    }
+
+    #[test]
+    fn depth_compress_chunked_preserves_correctness() {
+        use crate::scir::{compress_to_parallel_depth, scir_solve_chunked};
+        let circ = extract_scmr_gates("../demo/3_17_13.qasm");
+        let arch = test_compact(circ.qubits.len());
+        let result = scir_solve_chunked(&circ, &arch, 3, ReconcileStrategy::Reversal);
+        let compressed = compress_to_parallel_depth(&result);
+
+        let depth = compressed.steps.len().saturating_sub(1);
+        assert!(depth <= result.steps.len().saturating_sub(1),
+            "parallel depth {} should not exceed sequential step count {}", depth, result.steps.len() - 1);
+        assert!(compressed.cost as usize >= 2 * depth && compressed.cost as usize <= 4 * depth,
+            "cost {} not in expected range [{}, {}]", compressed.cost, 2 * depth, 4 * depth);
+
+        assert_slots_non_conflicting(&result, &compressed, &arch);
+
+        let all_implemented: std::collections::HashSet<usize> = compressed.steps.iter()
+            .flat_map(|s| s.implemented_gates.iter().map(|ig| ig.gate.id))
+            .collect();
+        for gate in &circ.gates {
+            assert!(all_implemented.contains(&gate.id),
+                "gate {} missing from compressed chunked result", gate.id);
+        }
+
+        assert_eq!(
+            result.steps.last().unwrap().map,
+            compressed.steps.last().unwrap().map,
+            "compressed final map should match original"
+        );
     }
 }
