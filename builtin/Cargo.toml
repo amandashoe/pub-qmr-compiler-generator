@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 itertools = "0.14.0"
+mimalloc = "0.1.52"
 once_cell = "1.21.3"
 petgraph = "0.7.1"
 rustworkx-core = "0.16.0"

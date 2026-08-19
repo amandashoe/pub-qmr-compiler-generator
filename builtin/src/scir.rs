@@ -9,7 +9,7 @@ use rand::Rng;
 
 use rayon::prelude::*;
 use once_cell::sync::OnceCell;
-use solver::topology::Topology;
+use solver::topology::{LocationSet, Topology};
 use solver::{backend::{solve, solve_from_map, solve_joint_optimize_parallel, solve_parallel}, structures::*, utils::*};
 #[derive(Debug, Serialize, Clone)]
 pub struct ScirArchitecture {
@@ -236,7 +236,9 @@ impl Transition<ScirGateImplementation, ScirArchitecture> for ScirTransition {
 }
 
 pub fn scir_transitions(step: &ScirStep, arch: &ScirArchitecture) -> Vec<ScirTransition> {
-    let registry = default_registry();
+    // Built once: this is called for every step of the search.
+    static REGISTRY: OnceCell<GateDefRegistry> = OnceCell::new();
+    let registry = REGISTRY.get_or_init(default_registry);
     let free_ancilla = free_ancilla_locations(step, arch);
     let blocked = blocked_locations(step, arch);
     let mut transitions = vec![ScirTransition { gate: None, duration: 0 }];
@@ -250,7 +252,7 @@ fn scir_step_cost(_step: &ScirStep, _arch: &ScirArchitecture) -> f64 {
 
 // ── Gate definitions ──────────────────────────────────────────────────────────
 
-fn free_ancilla_locations(step: &ScirStep, arch: &ScirArchitecture) -> HashSet<Location> {
+fn free_ancilla_locations(step: &ScirStep, arch: &ScirArchitecture) -> LocationSet {
     let in_progress_locs: HashSet<Location> = step.in_progress.keys()
         .flat_map(|ig| {
             ig.implementation.ancillae.iter().cloned()
@@ -267,15 +269,27 @@ fn free_ancilla_locations(step: &ScirStep, arch: &ScirArchitecture) -> HashSet<L
 
 fn blocked_locations(step: &ScirStep, arch: &ScirArchitecture) -> Vec<Location> {
     let free_ancilla = free_ancilla_locations(step, arch);
-    let blocked: HashSet<Location> = step.map.values()
-        .map(|ps| ps.location)
-        .chain(arch.magic_state_qubits.iter().cloned())
-        .filter(|loc| !free_ancilla.contains(loc))
-        .collect();
-    blocked.into_iter().collect()
+    // Collected straight into a `Vec` rather than through a `HashSet`: this
+    // runs once per gate realization over a map that covers the whole grid, and
+    // the callers (path search, path validation) stamp locations idempotently,
+    // so duplicates are harmless.
+    let mut blocked = Vec::with_capacity(step.map.len() + arch.magic_state_qubits.len());
+    blocked.extend(
+        step.map
+            .values()
+            .map(|ps| ps.location)
+            .filter(|loc| !free_ancilla.contains(loc)),
+    );
+    blocked.extend(
+        arch.magic_state_qubits
+            .iter()
+            .copied()
+            .filter(|loc| !free_ancilla.contains(loc)),
+    );
+    blocked
 }
 
-fn free_ancilla_neighbors(loc: Location, arch: &ScirArchitecture, free_ancilla: &HashSet<Location>) -> Vec<Location> {
+fn free_ancilla_neighbors(loc: Location, arch: &ScirArchitecture, free_ancilla: &LocationSet) -> Vec<Location> {
     let topology = arch.topology();
     let Some(id) = topology.id(loc) else {
         return Vec::new();
@@ -387,7 +401,7 @@ impl GateDef<ScirArchitecture, ScirGateImplementation> for MoveGateDef {
         &self,
         step: &ScirStep,
         arch: &ScirArchitecture,
-        free_ancilla: &HashSet<Location>,
+        free_ancilla: &LocationSet,
         blocked: &[Location],
     ) -> Box<dyn Iterator<Item = ImplementedGate<ScirGateImplementation>>> {
         let in_progress_qubits: HashSet<Qubit> = step.in_progress.keys()
@@ -471,7 +485,7 @@ impl GateDefRegistry {
     }
 
     /// Returns all valid transitions from the current step across all registered defs.
-    pub fn transition_gates(&self, step: &ScirStep, arch: &ScirArchitecture, free_ancilla: &HashSet<Location>, blocked: &[Location]) -> Vec<ScirTransition> {
+    pub fn transition_gates(&self, step: &ScirStep, arch: &ScirArchitecture, free_ancilla: &LocationSet, blocked: &[Location]) -> Vec<ScirTransition> {
         self.defs.iter()
             .flat_map(|(_, def)| {
                 let duration = def.duration();
@@ -596,11 +610,13 @@ fn mapping_heuristic(arch: &ScirArchitecture, circ: &Circuit, map: &QubitMap) ->
     }
     // The layering depends only on the circuit, not the map, but this runs once
     // per simulated-annealing iteration, so it must not clone the circuit.
-    let layers = circ.layer_refs();
-    for layer in layers {
-        for (g1, g2) in layer.iter().tuple_combinations() {
-            let r1 = get_gate_range(g1, arch, map);
-            let r2 = get_gate_range(g2, arch, map);
+    // Cached while the mapping search is running, so this costs no allocation
+    // per simulated-annealing iteration.
+    let layers = circ.layer_indices();
+    for layer in layers.iter() {
+        for (i1, i2) in layer.iter().tuple_combinations() {
+            let r1 = get_gate_range(&circ.gates[*i1], arch, map);
+            let r2 = get_gate_range(&circ.gates[*i2], arch, map);
             if overlap(r1, r2) {
                 overlaps += 1;
             }

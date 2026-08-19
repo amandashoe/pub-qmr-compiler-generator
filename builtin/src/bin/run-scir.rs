@@ -1,4 +1,5 @@
 use builtin::checker::check_result;
+use mimalloc::MiMalloc;
 use builtin::scir::{
     compress_to_parallel_depth, default_registry, scir_random_map, scir_solve, scir_solve_chunked,
     scir_solve_chunked_alternating, scir_solve_chunked_alternating_with_map,
@@ -60,6 +61,11 @@ struct Args {
     #[arg(long)]
     seed: Option<u64>,
 }
+
+/// The search allocates heavily (map clones, per-step candidate sets); the
+/// system allocator showed up in the profile.
+#[global_allocator]
+static GLOBAL: MiMalloc = MiMalloc;
 
 fn main() -> Result<(), IOError> {
     let args = Args::parse();

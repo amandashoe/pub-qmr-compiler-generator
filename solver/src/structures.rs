@@ -1,5 +1,5 @@
 use crate::config::CONFIG;
-use crate::topology::Topology;
+use crate::topology::{LocationSet, Topology};
 use crate::utils::simulated_anneal;
 use crate::utils::swap_random_array_elements;
 use itertools::Itertools;
@@ -17,6 +17,8 @@ use std::ops::Div;
 use std::ops::Index;
 use std::ops::Mul;
 use std::ops::Sub;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 #[derive(Hash, PartialEq, Eq, Clone, Copy, Debug, Serialize)]
 pub struct Qubit(isize);
@@ -265,11 +267,73 @@ impl PartialEq for Gate {
     }
 }
 
+thread_local! {
+    /// Layering of the circuit currently scoped by `Circuit::with_layer_cache`.
+    static LAYER_CACHE: RefCell<Option<(*const Circuit, Rc<Vec<Vec<usize>>>)>> =
+        const { RefCell::new(None) };
+}
+
 impl Circuit {
     pub fn layers(&self) -> Layers {
         Layers {
             remaining: self.gates.clone(),
         }
+    }
+
+    /// Gate indices grouped into ASAP layers, reusing the cached layering when
+    /// this circuit is the one currently scoped by [`Circuit::with_layer_cache`].
+    ///
+    /// The mapping heuristic re-derives the layering on every simulated
+    /// annealing iteration even though it depends only on the circuit.
+    pub fn layer_indices(&self) -> Rc<Vec<Vec<usize>>> {
+        if let Some(cached) = LAYER_CACHE.with(|cache| {
+            cache
+                .borrow()
+                .as_ref()
+                .filter(|(owner, _)| std::ptr::eq(*owner, self))
+                .map(|(_, layers)| Rc::clone(layers))
+        }) {
+            return cached;
+        }
+        Rc::new(self.compute_layer_indices())
+    }
+
+    /// Caches this circuit's layering for the duration of `f`.
+    ///
+    /// The cache is keyed on the circuit's address and is installed only while
+    /// `f` runs, during which `self` is necessarily alive, so the key cannot be
+    /// reused by a different circuit.
+    pub fn with_layer_cache<R>(&self, f: impl FnOnce() -> R) -> R {
+        let layers = Rc::new(self.compute_layer_indices());
+        let previous = LAYER_CACHE.with(|cache| {
+            cache
+                .borrow_mut()
+                .replace((self as *const Circuit, layers))
+        });
+        let result = f();
+        LAYER_CACHE.with(|cache| *cache.borrow_mut() = previous);
+        result
+    }
+
+    fn compute_layer_indices(&self) -> Vec<Vec<usize>> {
+        let mut last_layer_of_qubit: HashMap<Qubit, usize> = HashMap::default();
+        let mut layers: Vec<Vec<usize>> = Vec::new();
+        for (index, gate) in self.gates.iter().enumerate() {
+            let layer = gate
+                .qubits
+                .iter()
+                .filter_map(|q| last_layer_of_qubit.get(q).copied())
+                .max()
+                .map_or(0, |l| l + 1);
+            for q in &gate.qubits {
+                last_layer_of_qubit.insert(*q, layer);
+            }
+            if layer >= layers.len() {
+                layers.resize_with(layer + 1, Vec::new);
+            }
+            layers[layer].push(index);
+        }
+        layers
     }
 
     /// ASAP layering, borrowing the gates instead of cloning them.
@@ -415,7 +479,7 @@ pub trait GateDef<A: Architecture, I: GateImplementation> {
         &self,
         _step: &Step<I>,
         _arch: &A,
-        _free_ancilla: &HashSet<Location>,
+        _free_ancilla: &LocationSet,
         _blocked: &[Location],
     ) -> Box<dyn Iterator<Item = ImplementedGate<I>>>
     where

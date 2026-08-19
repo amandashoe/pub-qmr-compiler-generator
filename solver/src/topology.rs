@@ -350,6 +350,71 @@ pub fn is_valid_path(
     true
 }
 
+/// A set of locations backed by a bitmap indexed by location.
+///
+/// The routing loop rebuilds "which locations are free ancillae" for every gate
+/// realization and only ever asks for membership. A hash set made that one of
+/// the hottest allocations in the profile; locations are small dense integers,
+/// so a bitmap answers the same question without hashing.
+#[derive(Debug, Clone, Default)]
+pub struct LocationSet {
+    bits: Vec<bool>,
+}
+
+impl LocationSet {
+    pub fn with_capacity(locations: usize) -> Self {
+        LocationSet {
+            bits: vec![false; locations],
+        }
+    }
+
+    #[inline]
+    pub fn insert(&mut self, loc: Location) {
+        let index = loc.get_index();
+        if index >= self.bits.len() {
+            self.bits.resize(index + 1, false);
+        }
+        self.bits[index] = true;
+    }
+
+    #[inline]
+    pub fn contains(&self, loc: &Location) -> bool {
+        self.bits.get(loc.get_index()).copied().unwrap_or(false)
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        !self.bits.iter().any(|b| *b)
+    }
+}
+
+impl FromIterator<Location> for LocationSet {
+    fn from_iter<I: IntoIterator<Item = Location>>(iter: I) -> Self {
+        let mut set = LocationSet::default();
+        for loc in iter {
+            set.insert(loc);
+        }
+        set
+    }
+}
+
+#[cfg(test)]
+mod location_set_tests {
+    use super::*;
+
+    #[test]
+    fn membership_matches_insertions() {
+        let set: LocationSet = [Location::new(0), Location::new(7)].into_iter().collect();
+        assert!(set.contains(&Location::new(0)));
+        assert!(set.contains(&Location::new(7)));
+        assert!(!set.contains(&Location::new(3)));
+        // Out of range reads are misses, not panics.
+        assert!(!set.contains(&Location::new(1000)));
+        assert!(!LocationSet::with_capacity(4).contains(&Location::new(2)));
+        assert!(LocationSet::with_capacity(4).is_empty());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

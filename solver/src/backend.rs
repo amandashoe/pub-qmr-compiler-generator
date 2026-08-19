@@ -457,15 +457,17 @@ pub fn solve<
             let isom_cost = isom_map.clone().map(|x| map_h(&x));
 
             let sa_map = match isom_cost {
-                Some(c) if c == 0.0 => None,
-                _ => Some(sim_anneal_mapping_search(
-                    isom_map.clone().unwrap_or_else(|| random_map(c, arch)),
-                    arch,
-                    CONFIG.mapping_search_initial_temp,
-                    CONFIG.mapping_search_term_temp,
-                    CONFIG.mapping_search_cool_rate,
-                    map_h,
-                )),
+                Some(c2) if c2 == 0.0 => None,
+                _ => Some(c.with_layer_cache(|| {
+                    sim_anneal_mapping_search(
+                        isom_map.clone().unwrap_or_else(|| random_map(c, arch)),
+                        arch,
+                        CONFIG.mapping_search_initial_temp,
+                        CONFIG.mapping_search_term_temp,
+                        CONFIG.mapping_search_cool_rate,
+                        &map_h,
+                    )
+                })),
             };
             let sa_cost = sa_map.clone().map(|x| map_h(&x));
             let map = match (isom_cost, sa_cost) {
@@ -542,15 +544,17 @@ pub fn sabre_solve<
 
             let isom_cost = isom_map.clone().map(|x| map_h(&x));
             let sa_map = match isom_cost {
-                Some(c) if c == 0.0 => None,
-                _ => Some(sim_anneal_mapping_search(
-                    isom_map.clone().unwrap_or_else(|| random_map(c, arch)),
-                    arch,
-                    CONFIG.mapping_search_initial_temp,
-                    CONFIG.mapping_search_term_temp,
-                    CONFIG.mapping_search_cool_rate,
-                    map_h,
-                )),
+                Some(c2) if c2 == 0.0 => None,
+                _ => Some(c.with_layer_cache(|| {
+                    sim_anneal_mapping_search(
+                        isom_map.clone().unwrap_or_else(|| random_map(c, arch)),
+                        arch,
+                        CONFIG.mapping_search_initial_temp,
+                        CONFIG.mapping_search_term_temp,
+                        CONFIG.mapping_search_cool_rate,
+                        &map_h,
+                    )
+                })),
             };
             let sa_cost = sa_map.clone().map(|x| map_h(&x));
             match (isom_cost, sa_cost) {
