@@ -1,4 +1,6 @@
-use std::collections::{HashMap, HashSet};
+// Fx hashing: these maps are keyed by small integers and are rebuilt
+// constantly in the routing loop, where SipHash dominated the profile.
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use itertools::Itertools;
 use petgraph::{graph::NodeIndex, Graph};
@@ -6,6 +8,8 @@ use serde::Serialize;
 use rand::Rng;
 
 use rayon::prelude::*;
+use once_cell::sync::OnceCell;
+use solver::topology::Topology;
 use solver::{backend::{solve, solve_from_map, solve_joint_optimize_parallel, solve_parallel}, structures::*, utils::*};
 #[derive(Debug, Serialize, Clone)]
 pub struct ScirArchitecture {
@@ -13,6 +17,9 @@ pub struct ScirArchitecture {
     pub height: usize,
     pub alg_qubits: Vec<Location>,
     pub magic_state_qubits: Vec<Location>,
+    /// Built on first use from `get_graph()` and reused for every path query.
+    #[serde(skip)]
+    topology: OnceCell<Topology>,
 }
 
 impl Architecture for ScirArchitecture {
@@ -23,11 +30,16 @@ impl Architecture for ScirArchitecture {
     fn graph(&self) -> (Graph<Location, ()>, HashMap<Location, NodeIndex>) {
         return self.get_graph();
     }
+
+    fn topology(&self) -> &Topology {
+        self.topology
+            .get_or_init(|| Topology::from_graph(&self.get_graph().0))
+    }
 }
 impl ScirArchitecture {
     fn get_graph(&self) -> (Graph<Location, ()>, HashMap<Location, NodeIndex>) {
         let mut g = Graph::new();
-        let mut index_map = HashMap::new();
+        let mut index_map = HashMap::default();
         for i in 0..self.height {
             for j in 0..self.width {
                 let loc = Location::new(i * self.width + j);
@@ -100,6 +112,7 @@ pub fn compact_layout(alg_qubit_count: usize) -> ScirArchitecture {
         height,
         alg_qubits,
         magic_state_qubits,
+        topology: OnceCell::new(),
     };
 }
 
@@ -127,7 +140,7 @@ pub fn test_compact(alg_qubit_count: usize) -> ScirArchitecture {
     for i in (1..perimeter.len()).step_by(2) {
         magic_state_qubits.push(perimeter[i]);
     }
-    ScirArchitecture { width, height, alg_qubits, magic_state_qubits }
+    ScirArchitecture { width, height, alg_qubits, magic_state_qubits, topology: OnceCell::new() }
 }
 
 pub fn square_sparse_layout(alg_qubit_count: usize) -> ScirArchitecture {
@@ -162,6 +175,7 @@ pub fn square_sparse_layout(alg_qubit_count: usize) -> ScirArchitecture {
         height,
         alg_qubits,
         magic_state_qubits,
+        topology: OnceCell::new(),
     };
 }
 #[derive(Debug, Serialize, Clone, Hash, PartialEq, Eq)]
@@ -197,7 +211,7 @@ impl Transition<ScirGateImplementation, ScirArchitecture> for ScirTransition {
         ScirStep {
             time: next_time,
             map: step.map.clone(),
-            implemented_gates: HashSet::new(),
+            implemented_gates: HashSet::default(),
             in_progress,
         }
     }
@@ -227,7 +241,6 @@ pub fn scir_transitions(step: &ScirStep, arch: &ScirArchitecture) -> Vec<ScirTra
     let blocked = blocked_locations(step, arch);
     let mut transitions = vec![ScirTransition { gate: None, duration: 0 }];
     transitions.extend(registry.transition_gates(step, arch, &free_ancilla, &blocked));
-    println!("generated {} transitions", transitions.len());
     transitions
 }
 
@@ -263,10 +276,14 @@ fn blocked_locations(step: &ScirStep, arch: &ScirArchitecture) -> Vec<Location> 
 }
 
 fn free_ancilla_neighbors(loc: Location, arch: &ScirArchitecture, free_ancilla: &HashSet<Location>) -> Vec<Location> {
-    let (graph, index_map) = arch.graph();
-    let loc_index: HashMap<NodeIndex, Location> = index_map.iter().map(|(l, i)| (*i, *l)).collect();
-    graph.neighbors(index_map[&loc])
-        .map(|idx| loc_index[&idx])
+    let topology = arch.topology();
+    let Some(id) = topology.id(loc) else {
+        return Vec::new();
+    };
+    topology
+        .neighbors(id)
+        .iter()
+        .map(|&n| topology.location(n))
         .filter(|l| free_ancilla.contains(l))
         .collect()
 }
@@ -295,7 +312,7 @@ impl GateDef<ScirArchitecture, ScirGateImplementation> for CxGateDef {
         let (cpos, tpos) = (step.map[&gate.qubits[0]].location, step.map[&gate.qubits[1]].location);
         let starts = vertical_neighbors(cpos, arch.width, arch.height);
         let ends = horizontal_neighbors(tpos, arch.width);
-        all_paths(arch, starts, ends, blocked).any(|p| p == implementation.ancillae)
+        path_is_valid(arch, &starts, &ends, &blocked, &implementation.ancillae)
     }
 }
 
@@ -331,7 +348,7 @@ impl GateDef<ScirArchitecture, ScirGateImplementation> for TGateDef {
             .iter()
             .flat_map(|&m| horizontal_neighbors(m, arch.width))
             .collect();
-        all_paths(arch, starts, ends, blocked).any(|p| p == implementation.ancillae)
+        path_is_valid(arch, &starts, &ends, &blocked, &implementation.ancillae)
     }
 }
 
@@ -356,7 +373,7 @@ impl GateDef<ScirArchitecture, ScirGateImplementation> for MoveGateDef {
     ) -> HashMap<Qubit, PatchState> {
         let alg_qubit = gate.qubits[0];
         let anc_qubit = gate.qubits[1];
-        let mut result = HashMap::new();
+        let mut result = HashMap::default();
         if let (Some(alg_ps), Some(anc_ps)) = (map.get(&alg_qubit), map.get(&anc_qubit)) {
             let source_loc = alg_ps.location;
             let target_loc = anc_ps.location;
@@ -414,7 +431,7 @@ pub struct GateDefRegistry {
 
 impl GateDefRegistry {
     pub fn new() -> Self {
-        GateDefRegistry { defs: HashMap::new() }
+        GateDefRegistry { defs: HashMap::default() }
     }
 
     pub fn register(
@@ -577,8 +594,9 @@ fn mapping_heuristic(arch: &ScirArchitecture, circ: &Circuit, map: &QubitMap) ->
         }
         return true;
     }
-    let mut c = circ.clone();
-    let layers = circuit_to_layers(&mut c);
+    // The layering depends only on the circuit, not the map, but this runs once
+    // per simulated-annealing iteration, so it must not clone the circuit.
+    let layers = circ.layer_refs();
     for layer in layers {
         for (g1, g2) in layer.iter().tuple_combinations() {
             let r1 = get_gate_range(g1, arch, map);
@@ -628,7 +646,7 @@ pub fn compress_to_parallel_depth(
     for j in 0..n {
         let step = &result.steps[j];
         if !step.implemented_gates.is_empty() {
-            let mut locs = HashSet::new();
+            let mut locs = HashSet::default();
             for ig in &step.implemented_gates {
                 for q in &ig.gate.qubits {
                     if let Some(ps) = step.map.get(q) { locs.insert(ps.location); }
@@ -638,7 +656,7 @@ pub fn compress_to_parallel_depth(
             ops.push(Op { locs, kind: OpKind::Gate(j) });
         }
         if j < n - 1 {
-            let mut locs = HashSet::new();
+            let mut locs = HashSet::default();
             let next = &result.steps[j + 1];
             for (q, prev_ps) in &step.map {
                 if next.map.get(q).map(|ps| ps.location) != Some(prev_ps.location) {
@@ -681,13 +699,13 @@ pub fn compress_to_parallel_depth(
     let mut out_steps: Vec<ScirStep> = vec![ScirStep {
         time: 0,
         map: result.steps[0].map.clone(),
-        implemented_gates: HashSet::new(),
-        in_progress: HashMap::new(),
+        implemented_gates: HashSet::default(),
+        in_progress: HashMap::default(),
     }];
     let mut out_transitions: Vec<String> = vec![];
 
     for (slot_idx, &(op_start, op_end)) in groups.iter().enumerate() {
-        let mut gates: HashSet<ImplementedGate<ScirGateImplementation>> = HashSet::new();
+        let mut gates: HashSet<ImplementedGate<ScirGateImplementation>> = HashSet::default();
         let mut last_move_src: Option<usize> = None;
         let mut move_count = 0usize;
 
@@ -712,7 +730,7 @@ pub fn compress_to_parallel_depth(
             time: slot_idx + 1,
             map: end_map,
             implemented_gates: gates,
-            in_progress: HashMap::new(),
+            in_progress: HashMap::default(),
         });
     }
 
@@ -822,8 +840,8 @@ pub fn reconcile_maps(
     let mut current = ScirStep {
         time: 0,
         map: from.clone(),
-        implemented_gates: HashSet::new(),
-        in_progress: HashMap::new(),
+        implemented_gates: HashSet::default(),
+        in_progress: HashMap::default(),
     };
 
     let mut steps = vec![current.clone()];
@@ -1101,8 +1119,8 @@ fn reconcile_sabre(
     let mut current = ScirStep {
         time: 0,
         map: from.clone(),
-        implemented_gates: HashSet::new(),
-        in_progress: HashMap::new(),
+        implemented_gates: HashSet::default(),
+        in_progress: HashMap::default(),
     };
     let mut steps = vec![current.clone()];
     let mut transitions_taken: Vec<String> = vec![];
@@ -1114,7 +1132,7 @@ fn reconcile_sabre(
         .collect();
 
     // Per-qubit decay: recently-moved qubits get penalised so others get a turn.
-    let mut decay: HashMap<Qubit, f64> = HashMap::new();
+    let mut decay: HashMap<Qubit, f64> = HashMap::default();
 
     loop {
         let misplaced: Vec<Qubit> = targets.iter()
@@ -1219,8 +1237,8 @@ fn reconcile_by_reversal_compressed(
     // pos_stack[i] = qubit position after i canonical moves.
     // index_stack[i] = index into forward_moves of the move that brought us to pos_stack[i+1].
     // Invariant: all positions in pos_stack are distinct.
-    let mut canonical_indices: HashSet<usize> = HashSet::new();
-    let mut moves_by_qubit: HashMap<Qubit, Vec<usize>> = HashMap::new();
+    let mut canonical_indices: HashSet<usize> = HashSet::default();
+    let mut moves_by_qubit: HashMap<Qubit, Vec<usize>> = HashMap::default();
     for (i, (q, _, _)) in forward_moves.iter().enumerate() {
         moves_by_qubit.entry(*q).or_default().push(i);
     }
@@ -1261,8 +1279,8 @@ fn reconcile_by_reversal_compressed(
     let mut current = ScirStep {
         time: 0,
         map: chunk_result.steps.last().unwrap().map.clone(),
-        implemented_gates: HashSet::new(),
-        in_progress: HashMap::new(),
+        implemented_gates: HashSet::default(),
+        in_progress: HashMap::default(),
     };
     let mut steps = vec![current.clone()];
     let mut transitions_taken: Vec<String> = vec![];
@@ -1331,8 +1349,8 @@ fn compress_reconcile_result(
         .collect();
 
     // Loop cancellation: same algorithm as reconcile_by_reversal_compressed.
-    let mut canonical_indices: HashSet<usize> = HashSet::new();
-    let mut moves_by_qubit: HashMap<Qubit, Vec<usize>> = HashMap::new();
+    let mut canonical_indices: HashSet<usize> = HashSet::default();
+    let mut moves_by_qubit: HashMap<Qubit, Vec<usize>> = HashMap::default();
     for (i, (q, _, _)) in moves.iter().enumerate() {
         moves_by_qubit.entry(*q).or_default().push(i);
     }
@@ -1362,8 +1380,8 @@ fn compress_reconcile_result(
     let mut current = ScirStep {
         time: 0,
         map: result.steps[0].map.clone(),
-        implemented_gates: HashSet::new(),
-        in_progress: HashMap::new(),
+        implemented_gates: HashSet::default(),
+        in_progress: HashMap::default(),
     };
     let mut steps = vec![current.clone()];
     let mut transitions_taken: Vec<String> = vec![];
@@ -1434,8 +1452,8 @@ fn reconcile_by_reversal(
     let mut current = ScirStep {
         time: 0,
         map: chunk_result.steps.last().unwrap().map.clone(),
-        implemented_gates: HashSet::new(),
-        in_progress: HashMap::new(),
+        implemented_gates: HashSet::default(),
+        in_progress: HashMap::default(),
     };
     let mut steps = vec![current.clone()];
     let mut transitions_taken: Vec<String> = vec![];
@@ -1546,7 +1564,7 @@ pub fn scir_solve_chunked_with_map(
     // consistent: the first step of chunk i+1 uses the same ancilla IDs as the last
     // step of reconcile i.
     let mut sequence: Vec<CompilerResult<ScirGateImplementation>> = Vec::new();
-    let mut rename: HashMap<Qubit, Qubit> = HashMap::new();
+    let mut rename: HashMap<Qubit, Qubit> = HashMap::default();
 
     for (mut result, opt_reconcile) in chunk_pairs {
         if !rename.is_empty() {
@@ -1654,7 +1672,7 @@ fn reverse_result(
 
     // Reversed implemented_gates: empty for pad steps, then original steps reversed.
     let rev_implemented: Vec<HashSet<ImplementedGate<ScirGateImplementation>>> = (0..pad)
-        .map(|_| HashSet::new())
+        .map(|_| HashSet::default())
         .chain(result.steps.iter().rev().map(|s| s.implemented_gates.clone()))
         .collect();
 
@@ -1751,7 +1769,7 @@ pub fn scir_solve_chunked_alternating_with_map(
         .collect();
 
     let mut sequence: Vec<CompilerResult<ScirGateImplementation>> = Vec::new();
-    let mut rename: HashMap<Qubit, Qubit> = HashMap::new();
+    let mut rename: HashMap<Qubit, Qubit> = HashMap::default();
 
     for i in 0..n {
         let result = rename_result(chunk_results[i].take().unwrap(), &rename);

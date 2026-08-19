@@ -3,11 +3,12 @@ use crate::structures::*;
 use crate::utils::*;
 use itertools::Itertools;
 use petgraph::graph::NodeIndex;
+use petgraph::Graph;
 use rand::seq::IndexedRandom;
 use rayon::prelude::*;
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::flag;
-use std::collections::HashSet;
+use rustc_hash::FxHashSet as HashSet;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -15,10 +16,11 @@ use std::thread;
 use std::time::Duration;
 
 use std::time::Instant;
-use std::{collections::HashMap, fmt::Debug};
+use rustc_hash::FxHashMap as HashMap;
+use std::fmt::Debug;
 
 fn random_map<T: Architecture>(c: &Circuit, arch: &T) -> QubitMap {
-    let mut map = HashMap::new();
+    let mut map = HashMap::default();
     let mut rng = &mut rand::rng();
     let locations = arch.locations();
     let v = locations.choose_multiple(&mut rng, c.qubits.len());
@@ -28,12 +30,30 @@ fn random_map<T: Architecture>(c: &Circuit, arch: &T) -> QubitMap {
     return map;
 }
 
-fn isomorphism_map<T: Architecture>(c: &Circuit, arch: &T) -> Option<QubitMap> {
-    let interact_graph = build_interaction_graph(c);
-    let (mut graph, _) = arch.graph();
-    if arch.locations().len() < arch.graph().0.node_count() {
-        graph = reduced_graph(arch)
+/// The architecture graph the isomorphism search embeds into.
+///
+/// Built once per search: `arch.graph()` reconstructs the whole graph on every
+/// call, and this used to be rebuilt for every circuit prefix.
+fn isomorphism_search_graph<T: Architecture>(arch: &T) -> Graph<Location, ()> {
+    let (graph, _) = arch.graph();
+    if arch.locations().len() < graph.node_count() {
+        reduced_graph(arch)
+    } else {
+        graph
     }
+}
+
+fn isomorphism_map<T: Architecture>(c: &Circuit, arch: &T) -> Option<QubitMap> {
+    isomorphism_map_in(c, arch, &isomorphism_search_graph(arch))
+}
+
+fn isomorphism_map_in<T: Architecture>(
+    c: &Circuit,
+    arch: &T,
+    graph: &Graph<Location, ()>,
+) -> Option<QubitMap> {
+    let interact_graph = build_interaction_graph(c);
+    let graph = graph.clone();
     let alg_locs: HashSet<Location> = arch.locations().into_iter().collect();
     let isom = vf2::subgraph_isomorphisms(&interact_graph, &graph).first();
     isom.map(|v| {
@@ -84,25 +104,42 @@ fn randomly_extend_partial_map<T: Architecture>(c: &Circuit, arch: &T, map: &Qub
     return extended;
 }
 
+/// Largest circuit prefix that still embeds into the architecture, mapped and
+/// randomly extended to the full qubit set.
+///
+/// A prefix's interaction graph only gains edges as the prefix grows, so if a
+/// prefix embeds then every shorter prefix does too. Feasibility is therefore
+/// monotone and the largest feasible prefix can be found by binary search in
+/// `O(log n)` subgraph-isomorphism calls instead of scanning every prefix.
 fn incremental_isomorphism_map<T: Architecture>(c: &Circuit, arch: &T) -> Option<QubitMap> {
-    let mut gates = &c.gates[..1];
-    let mut prefix_circuit = circuit_from_gates(gates);
-    let mut isom_map = None;
-    let mut candidate = isomorphism_map(&prefix_circuit, arch);
-    let mut i = 1;
-    while candidate.is_some() && i < c.gates.len() {
-        gates = &c.gates[..i];
-        prefix_circuit = circuit_from_gates(gates);
-        candidate = isomorphism_map(&prefix_circuit, arch);
-        if candidate.is_some() {
-            let full_map = candidate
-                .clone()
-                .map(|m| randomly_extend_partial_map(c, arch, &m));
-            isom_map = full_map;
-        }
-        i += 1;
+    // Matches the previous bounds: prefixes `1..c.gates.len()`, so a
+    // single-gate circuit has nothing to search.
+    if c.gates.len() < 2 {
+        return None;
     }
-    return isom_map;
+    let graph = isomorphism_search_graph(arch);
+
+    let feasible = |len: usize| isomorphism_map_in(&circuit_from_gates(&c.gates[..len]), arch, &graph);
+
+    let mut best: Option<QubitMap> = None;
+    let (mut low, mut high) = (1usize, c.gates.len() - 1);
+    while low <= high {
+        let mid = low + (high - low) / 2;
+        match feasible(mid) {
+            Some(map) => {
+                best = Some(map);
+                low = mid + 1;
+            }
+            None => {
+                if mid == 1 {
+                    return None;
+                }
+                high = mid - 1;
+            }
+        }
+    }
+
+    best.map(|m| randomly_extend_partial_map(c, arch, &m))
 }
 
 fn incremental_isomorphism_map_with_timeout<T: Architecture + Send + Sync + Clone + 'static>(
@@ -124,41 +161,56 @@ fn incremental_isomorphism_map_with_timeout<T: Architecture + Send + Sync + Clon
     }
 }
 
+/// Samples one neighbouring map: either swap two qubits' locations, or move a
+/// qubit onto a free location.
+///
+/// The move space is `|qubits| * (|qubits| - 1) + |qubits| * |free locations|`.
+/// Materialising it as boxed closures — as this used to — allocated that many
+/// heap closures on *every* simulated-annealing iteration. Sampling an index
+/// out of the same space and applying only the chosen move is equivalent and
+/// costs one map clone.
 fn random_neighbor<T: Architecture>(map: &QubitMap, arch: &T) -> QubitMap {
-    let mut moves: Vec<Box<dyn Fn(&QubitMap) -> QubitMap>> = Vec::new();
-    for q1 in map.keys() {
-        for q2 in map.keys() {
-            if q1 == q2 {
-                continue;
-            }
-            // Swap only the location field; patch type and boundary stay with the qubit.
-            let swap_keys = |m: &QubitMap| {
-                let mut new_map = m.clone();
-                let loc1 = m[q1].location;
-                let loc2 = m[q2].location;
-                new_map.get_mut(q1).unwrap().location = loc2;
-                new_map.get_mut(q2).unwrap().location = loc1;
-                return new_map;
-            };
-            moves.push(Box::new(swap_keys));
-        }
+    let qubits: Vec<Qubit> = map.keys().copied().collect();
+    if qubits.len() < 2 {
+        return map.clone();
     }
+
     let occupied: HashSet<Location> = map.values().map(|ps| ps.location).collect();
-    for q in map.keys() {
-        for l in arch.locations() {
-            if !occupied.contains(&l) {
-                let into_open = move |m: &QubitMap| {
-                    let mut new_map = m.clone();
-                    new_map.get_mut(q).unwrap().location = l;
-                    return new_map;
-                };
-                moves.push(Box::new(into_open));
-            }
-        }
+    let free: Vec<Location> = arch
+        .locations()
+        .into_iter()
+        .filter(|l| !occupied.contains(l))
+        .collect();
+
+    let swap_moves = qubits.len() * (qubits.len() - 1);
+    let move_moves = qubits.len() * free.len();
+    let total = swap_moves + move_moves;
+    if total == 0 {
+        return map.clone();
     }
-    let rng = &mut rand::rng();
-    let chosen_move = moves.choose(rng).unwrap();
-    return chosen_move(&map);
+
+    let mut new_map = map.clone();
+    let choice = rand::random_range(..total);
+    if choice < swap_moves {
+        // Index into the ordered pairs (q1, q2) with q1 != q2.
+        let i = choice / (qubits.len() - 1);
+        let mut j = choice % (qubits.len() - 1);
+        if j >= i {
+            j += 1;
+        }
+        let (q1, q2) = (qubits[i], qubits[j]);
+        let loc1 = map[&q1].location;
+        let loc2 = map[&q2].location;
+        // Swap only the location field; patch type and boundary stay with the qubit.
+        new_map.get_mut(&q1).unwrap().location = loc2;
+        new_map.get_mut(&q2).unwrap().location = loc1;
+    } else {
+        let rest = choice - swap_moves;
+        let q = qubits[rest / free.len()];
+        let l = free[rest % free.len()];
+        new_map.get_mut(&q).unwrap().location = l;
+    }
+    new_map
 }
 
 fn sim_anneal_mapping_search<T: Architecture>(
@@ -213,8 +265,8 @@ fn route<
     let mut step_0 = Step {
         time: 0,
         map: initial_map,
-        implemented_gates: HashSet::new(),
-        in_progress: HashMap::new(),
+        implemented_gates: HashSet::default(),
+        in_progress: HashMap::default(),
     };
     step_0.apply_completions(map_effect_fn);
     let mut current_circ = c.clone();
@@ -266,7 +318,6 @@ fn route<
                 steps.push(s);
                 trans_taken.push(trans.repr());
                 cost += trans.cost(arch);
-                println!("gates remaining: {}", current_circ.gates.len());
             }
             None => {
                 panic!("No valid next step found");
@@ -304,8 +355,13 @@ fn find_best_next_step<
 ) -> Option<(Step<G>, R, f64)> {
     let mut best_options = Vec::new();
     let mut best_cost = std::f64::MAX;
-    let executable = c.layers().next().unwrap_or(vec![]);
-    let next_layer = c.layers().next().unwrap_or(vec![]);
+    // `layers().next()` clones the whole remaining gate list to build a
+    // partition we then throw away; `get_front_layer()` computes the same first
+    // layer without that clone.
+    // NOTE: `next_layer` reproduces the pre-existing behaviour of taking the
+    // *first* layer again rather than the second one. See the report.
+    let executable = c.get_front_layer();
+    let next_layer = c.get_front_layer();
     let mut routing_search_cool_rate = CONFIG.routing_search_cool_rate;
     let routing_search_initial_temp = CONFIG.routing_search_initial_temp;
     let routing_search_term_temp = CONFIG.routing_search_term_temp;

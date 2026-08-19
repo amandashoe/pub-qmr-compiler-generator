@@ -1,4 +1,6 @@
-use std::collections::{HashMap, HashSet};
+// Fx hashing: these maps are keyed by small integers and are rebuilt
+// constantly in the routing loop, where SipHash dominated the profile.
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use solver::structures::*;
 
@@ -78,8 +80,8 @@ fn check_realizations(
     let empty_step = ScirStep {
         time: step.time,
         map: step.map.clone(),
-        implemented_gates: HashSet::new(),
-        in_progress: HashMap::new(),
+        implemented_gates: HashSet::default(),
+        in_progress: HashMap::default(),
     };
 
     for ig in &step.implemented_gates {
@@ -241,8 +243,8 @@ mod tests {
         result: &CompilerResult<ScirGateImplementation>,
         step_idx: usize,
     ) -> std::collections::HashSet<solver::structures::Location> {
-        use std::collections::HashSet;
-        let mut locs = HashSet::new();
+        use rustc_hash::FxHashSet as HashSet;
+        let mut locs = HashSet::default();
         let step = &result.steps[step_idx];
         for ig in &step.implemented_gates {
             for q in &ig.gate.qubits {
@@ -257,8 +259,8 @@ mod tests {
         result: &CompilerResult<ScirGateImplementation>,
         src_step: usize,
     ) -> std::collections::HashSet<solver::structures::Location> {
-        use std::collections::HashSet;
-        let mut locs = HashSet::new();
+        use rustc_hash::FxHashSet as HashSet;
+        let mut locs = HashSet::default();
         let (prev, next) = (&result.steps[src_step], &result.steps[src_step + 1]);
         for (q, prev_ps) in &prev.map {
             if next.map.get(q).map(|ps| ps.location) != Some(prev_ps.location) {
@@ -298,7 +300,7 @@ mod tests {
         compressed: &CompilerResult<ScirGateImplementation>,
         arch: &crate::scir::ScirArchitecture,
     ) {
-        use std::collections::HashSet;
+        use rustc_hash::FxHashSet as HashSet;
         use crate::scir::{default_registry, scir_transitions};
         use solver::structures::Location;
         let registry = default_registry();

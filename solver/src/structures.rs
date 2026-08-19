@@ -1,4 +1,5 @@
 use crate::config::CONFIG;
+use crate::topology::Topology;
 use crate::utils::simulated_anneal;
 use crate::utils::swap_random_array_elements;
 use itertools::Itertools;
@@ -6,7 +7,9 @@ use petgraph::graph::NodeIndex;
 use petgraph::Graph;
 use serde::Deserialize;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+// Fx hashing: these maps are keyed by small integers and are rebuilt
+// constantly in the routing loop, where SipHash dominated the profile.
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::ops::Add;
@@ -269,8 +272,34 @@ impl Circuit {
         }
     }
 
+    /// ASAP layering, borrowing the gates instead of cloning them.
+    ///
+    /// Equivalent to repeatedly taking `get_front_layer()` and removing it
+    /// (see `circuit_to_layers`), but in a single pass: a gate sits one layer
+    /// after the latest gate it shares a qubit with.
+    pub fn layer_refs(&self) -> Vec<Vec<&Gate>> {
+        let mut last_layer_of_qubit: HashMap<Qubit, usize> = HashMap::default();
+        let mut layers: Vec<Vec<&Gate>> = Vec::new();
+        for gate in &self.gates {
+            let layer = gate
+                .qubits
+                .iter()
+                .filter_map(|q| last_layer_of_qubit.get(q).copied())
+                .max()
+                .map_or(0, |l| l + 1);
+            for q in &gate.qubits {
+                last_layer_of_qubit.insert(*q, layer);
+            }
+            if layer >= layers.len() {
+                layers.resize_with(layer + 1, Vec::new);
+            }
+            layers[layer].push(gate);
+        }
+        layers
+    }
+
     pub fn get_front_layer(&self) -> Vec<Gate> {
-        let mut blocked_qubits: HashSet<Qubit> = HashSet::new();
+        let mut blocked_qubits: HashSet<Qubit> = HashSet::default();
         let mut gates = Vec::new();
         for g in &self.gates {
             let gate_qubits = &g.qubits;
@@ -283,7 +312,10 @@ impl Circuit {
         return gates;
     }
     pub fn remove_gates(&mut self, gates: &Vec<Gate>) {
-        self.gates.retain(|g| !gates.contains(g));
+        // Gate equality is by id, so a set membership test turns this from
+        // O(remaining * removed) into O(remaining + removed).
+        let removed: HashSet<usize> = gates.iter().map(|g| g.id).collect();
+        self.gates.retain(|g| !removed.contains(&g.id));
     }
     pub fn reversed(&self) -> Circuit {
         let mut copy = self.clone();
@@ -304,7 +336,7 @@ impl Iterator for Layers {
             return None;
         }
 
-        let mut blocked_qubits: HashSet<Qubit> = HashSet::new();
+        let mut blocked_qubits: HashSet<Qubit> = HashSet::default();
         let mut this_layer = Vec::new();
         let mut rest = Vec::new();
 
@@ -329,7 +361,7 @@ impl Iterator for Layers {
 }
 
 pub fn circuit_from_gates(gates: &[Gate]) -> Circuit {
-    let mut qubits = HashSet::new();
+    let mut qubits = HashSet::default();
     for gate in gates {
         for qubit in &gate.qubits {
             qubits.insert(*qubit);
@@ -365,7 +397,7 @@ pub trait GateDef<A: Architecture, I: GateImplementation> {
         _implementation: &I,
         _map: &QubitMap,
     ) -> HashMap<Qubit, PatchState> {
-        HashMap::new()
+        HashMap::default()
     }
 
     /// Returns true if `implementation` is a valid realization of `gate` in `step`.
@@ -480,7 +512,7 @@ impl<G: GateImplementation> Step<G> {
                 let mut step = Step {
                     time: self.time,
                     map: self.map.clone(),
-                    implemented_gates: HashSet::new(),
+                    implemented_gates: HashSet::default(),
                     in_progress: self.in_progress.clone(),
                 };
                 step.max_step(&order, arch, &implement_gate, duration_fn, map_effect_fn);
@@ -500,7 +532,7 @@ impl<G: GateImplementation> Step<G> {
                 let mut step = Step {
                     time: self.time,
                     map: self.map.clone(),
-                    implemented_gates: HashSet::new(),
+                    implemented_gates: HashSet::default(),
                     in_progress: self.in_progress.clone(),
                 };
                 step.max_step(&order, arch, &implement_gate, duration_fn, map_effect_fn);
@@ -522,7 +554,7 @@ impl<G: GateImplementation> Step<G> {
             let mut step = Step {
                 time: self.time,
                 map: self.map.clone(),
-                implemented_gates: HashSet::new(),
+                implemented_gates: HashSet::default(),
                 in_progress: self.in_progress.clone(),
             };
             step.max_step(&best_order, arch, &implement_gate, duration_fn, map_effect_fn);
@@ -542,7 +574,7 @@ impl<G: GateImplementation> Step<G> {
         let orders = executable.iter().cloned().permutations(executable.len());
         for order in orders {
             for gate in order {
-                let mut seen = HashSet::new();
+                let mut seen = HashSet::default();
                 for implementation in implement_gate(self, arch, &gate).into_iter() {
                     let seen = seen.insert(implementation.clone());
                     assert!(seen);
@@ -585,6 +617,14 @@ pub trait Transition<T: GateImplementation, A: Architecture> {
 pub trait Architecture {
     fn locations(&self) -> Vec<Location>;
     fn graph(&self) -> (Graph<Location, ()>, HashMap<Location, NodeIndex>);
+
+    /// Cached adjacency for the routing search.
+    ///
+    /// `graph()` rebuilds a fresh `petgraph::Graph` on every call, which is far
+    /// too expensive to do per path query. Implementations should build a
+    /// [`Topology`] once (e.g. behind a `OnceCell`) and hand out a reference to
+    /// it. [`Topology::from_graph`] derives one from `graph()`.
+    fn topology(&self) -> &Topology;
 }
 
 #[derive(Debug, Serialize, Clone, Hash, PartialEq, Eq)]
@@ -650,7 +690,11 @@ mod tests {
     impl Architecture for MockArch {
         fn locations(&self) -> Vec<Location> { vec![] }
         fn graph(&self) -> (Graph<Location, ()>, HashMap<Location, NodeIndex>) {
-            (Graph::new(), HashMap::new())
+            (Graph::new(), HashMap::default())
+        }
+        fn topology(&self) -> &Topology {
+            static EMPTY: std::sync::OnceLock<Topology> = std::sync::OnceLock::new();
+            EMPTY.get_or_init(|| Topology::from_graph(&Graph::new()))
         }
     }
 
@@ -670,7 +714,7 @@ mod tests {
     }
 
     fn empty_step() -> Step<MockImpl> {
-        Step { time: 0, map: HashMap::new(), implemented_gates: HashSet::new(), in_progress: HashMap::new() }
+        Step { time: 0, map: HashMap::default(), implemented_gates: HashSet::default(), in_progress: HashMap::default() }
     }
 
     // ── Bell pair hardware math (Sinclair et al. numbers) ────────────────────
@@ -733,7 +777,7 @@ mod tests {
             Some(MockImpl { remote: true })
         };
 
-        step.max_step(&gates, &arch, &budgeted, &|_| 1, &|_, _, _| HashMap::new());
+        step.max_step(&gates, &arch, &budgeted, &|_| 1, &|_, _, _| HashMap::default());
         assert_eq!(step.implemented_gates.len(), 0,
             "Expected all remote gates deferred with budget=0, but {} were implemented",
             step.implemented_gates.len());
@@ -756,7 +800,7 @@ mod tests {
             Some(MockImpl { remote: true })
         };
 
-        step.max_step(&gates, &arch, &budgeted, &|_| 1, &|_, _, _| HashMap::new());
+        step.max_step(&gates, &arch, &budgeted, &|_| 1, &|_, _, _| HashMap::default());
         assert_eq!(step.implemented_gates.len(), 3,
             "Expected all 3 remote gates with budget=40, got {}",
             step.implemented_gates.len());
@@ -779,7 +823,7 @@ mod tests {
             Some(MockImpl { remote: true })
         };
 
-        step.max_step(&gates, &arch, &budgeted, &|_| 1, &|_, _, _| HashMap::new());
+        step.max_step(&gates, &arch, &budgeted, &|_| 1, &|_, _, _| HashMap::default());
         assert_eq!(step.implemented_gates.len(), 1,
             "Expected exactly 1 remote gate with budget=1, got {}",
             step.implemented_gates.len());
@@ -797,7 +841,7 @@ mod tests {
             Some(MockImpl { remote: false })
         };
 
-        step.max_step(&gates, &arch, &local_realize, &|_| 1, &|_, _, _| HashMap::new());
+        step.max_step(&gates, &arch, &local_realize, &|_| 1, &|_, _, _| HashMap::default());
         // All 3 local gates should be scheduled regardless of Bell pair budget
         assert_eq!(step.implemented_gates.len(), 3,
             "Local gates should not be limited by Bell pair budget");

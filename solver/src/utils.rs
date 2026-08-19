@@ -1,4 +1,6 @@
 use crate::structures::*;
+use crate::topology::{is_valid_path, shortest_path_into, PathScratch};
+use std::cell::RefCell;
 
 use itertools::{max, Itertools};
 use petgraph::graph::{Node, NodeIndex};
@@ -9,7 +11,9 @@ use rand::Rng;
 use regex::Regex;
 use rustworkx_core::steiner_tree::steiner_tree;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+// Fx hashing: these maps are keyed by small integers and are rebuilt
+// constantly in the routing loop, where SipHash dominated the profile.
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::fs::File;
 use std::io::{self, BufRead};
 use std::iter::from_fn;
@@ -24,7 +28,7 @@ pub fn extract_cnots(filename: &str) -> Circuit {
     let file = File::open(filename).unwrap();
     let lines = io::BufReader::new(file).lines();
     let mut gates = Vec::new();
-    let mut qubits = HashSet::new();
+    let mut qubits = HashSet::default();
     let mut id = 0;
     let cx_re = Regex::new(r"cx\s+q\[(\d+)\],\s*q\[(\d+)\];").unwrap();
     for line in lines {
@@ -54,7 +58,7 @@ pub fn extract_scmr_gates(filename: &str) -> Circuit {
     let file = File::open(filename).unwrap();
     let lines = io::BufReader::new(file).lines();
     let mut gates = Vec::new();
-    let mut qubits = HashSet::new();
+    let mut qubits = HashSet::default();
     let mut id = 0;
     let cx_re = Regex::new(r"cx\s+q\[(\d+)\],\s*q\[(\d+)\];").unwrap();
     let t_re = Regex::new(r"(t|tdg)\s+q\[(\d+)\];").unwrap();
@@ -110,7 +114,7 @@ pub fn extract_gates(filename: &str, gate_types: &[&str]) -> Circuit {
     let file = File::open(filename).unwrap();
     let lines = io::BufReader::new(file).lines();
     let mut gates = Vec::new();
-    let mut qubits = HashSet::new();
+    let mut qubits = HashSet::default();
     let mut id = 0;
     let mut patterns: Vec<(Regex, GateHandler)> = vec![];
     if gate_types.contains(&"CX") {
@@ -243,7 +247,7 @@ pub fn drop_zeros_and_normalize<T: IntoIterator<Item = (f64, f64)> + Clone>(
 }
 
 fn graph_from_edge_vec(edges: Vec<(Location, Location)>) -> Graph<Location, ()> {
-    let mut nodes = HashMap::new();
+    let mut nodes = HashMap::default();
     let mut g = Graph::new();
     for (a, b) in &edges {
         if !nodes.contains_key(a) {
@@ -361,48 +365,69 @@ pub fn values<T: Clone, U: Clone>(map: &HashMap<T, U>) -> Vec<U> {
     map.values().cloned().collect()
 }
 
+thread_local! {
+    /// Per-thread search buffers, reused across queries so a path search does
+    /// not allocate. Sized on first use and grown if a larger architecture
+    /// comes along.
+    static PATH_SCRATCH: RefCell<PathScratch> = RefCell::new(PathScratch::default());
+}
+
+/// Runs `f` with this thread's reusable path-search scratch buffers.
+pub fn with_path_scratch<R>(f: impl FnOnce(&mut PathScratch) -> R) -> R {
+    PATH_SCRATCH.with(|scratch| f(&mut scratch.borrow_mut()))
+}
+
 pub fn shortest_path<A: Architecture>(
     arch: &A,
     starts: Vec<Location>,
     ends: Vec<Location>,
     blocked: Vec<Location>,
 ) -> Option<Vec<Location>> {
-    let (mut graph, mut loc_to_node) = arch.graph();
-    for loc in blocked.iter() {
-        let old_last = graph[graph.node_indices().last().unwrap()];
-        graph.remove_node(loc_to_node[loc]);
-        loc_to_node.insert(old_last, loc_to_node[loc]);
-        loc_to_node.remove(loc);
-    }
-    let mut best: Option<(i32, Vec<NodeIndex>)> = None;
-    for start in &starts {
-        for end in &ends {
-            if loc_to_node.contains_key(start) && loc_to_node.contains_key(end) {
-                let res = petgraph::algo::astar(
-                    &graph,
-                    loc_to_node[&start],
-                    |finish| finish == loc_to_node[&end],
-                    |_e| 1,
-                    |_| 0,
-                );
-                if best.is_none()
-                    || ((&res).is_some() && &res.as_ref().unwrap().0 < &best.as_ref().unwrap().0)
-                {
-                    best = res;
-                }
-            }
+    let topology = arch.topology();
+    with_path_scratch(|scratch| {
+        let mut path = Vec::new();
+        if shortest_path_into(topology, &starts, &ends, &blocked, scratch, &mut path) {
+            Some(path)
+        } else {
+            None
         }
-    }
-    match best {
-        None => None,
-        Some((_, path)) => Some(path.into_iter().map(|x| graph[x]).collect()),
-    }
+    })
+}
+
+/// Writes the shortest path into `out`, avoiding the `Vec` allocation that
+/// [`shortest_path`] returns. Returns `false` when there is no path.
+pub fn shortest_path_buf<A: Architecture>(
+    arch: &A,
+    starts: &[Location],
+    ends: &[Location],
+    blocked: &[Location],
+    out: &mut Vec<Location>,
+) -> bool {
+    let topology = arch.topology();
+    with_path_scratch(|scratch| shortest_path_into(topology, starts, ends, blocked, scratch, out))
+}
+
+/// True when `path` is a simple, unblocked path from a location in `starts` to
+/// one in `ends`.
+///
+/// Replaces `all_paths(..).any(|p| p == path)`: enumerating every simple path
+/// to test membership is exponential, while checking the candidate directly is
+/// linear in its length.
+pub fn path_is_valid<A: Architecture>(
+    arch: &A,
+    starts: &[Location],
+    ends: &[Location],
+    blocked: &[Location],
+    path: &[Location],
+) -> bool {
+    let topology = arch.topology();
+    with_path_scratch(|scratch| is_valid_path(topology, starts, ends, blocked, path, scratch))
 }
 
 pub fn identity_application<T: GateImplementation>(step: &Step<T>) -> Step<T> {
     return Step {
         time: step.time,
-        implemented_gates: HashSet::new(),
+        implemented_gates: HashSet::default(),
         map: step.map.clone(),
         in_progress: step.in_progress.clone(),
     };
@@ -606,8 +631,8 @@ pub fn steiner_trees<A: Architecture>(
 }
 
 pub fn build_criticality_table(c: &Circuit) -> HashMap<usize, usize> {
-    let mut qubit_table: HashMap<usize, usize> = HashMap::new();
-    let mut gate_table: HashMap<usize, usize> = HashMap::new();
+    let mut qubit_table: HashMap<usize, usize> = HashMap::default();
+    let mut gate_table: HashMap<usize, usize> = HashMap::default();
     for gate in &c.gates {
         let d = max(c.qubits.iter().map(|x| qubit_table.get(&x.get_index())))
             .flatten()
@@ -622,7 +647,7 @@ pub fn build_criticality_table(c: &Circuit) -> HashMap<usize, usize> {
 }
 
 pub fn build_interaction_graph(c: &Circuit) -> Graph<Qubit, usize> {
-    let mut nodes = HashMap::new();
+    let mut nodes = HashMap::default();
     let mut g = Graph::new();
     for qubit in &c.qubits {
         nodes.insert(*qubit, g.add_node(*qubit));
@@ -838,7 +863,7 @@ pub fn swap_random_array_elements<T: Clone>(array: &Vec<T>) -> Vec<T> {
 pub fn reduced_graph<A: Architecture>(arch: &A) -> Graph<Location, ()> {
     let (full_graph, index_map) = arch.graph();
     let mut reduced_graph = Graph::new();
-    let mut reduced_index_map = HashMap::new();
+    let mut reduced_index_map = HashMap::default();
     let locations = arch.locations();
     for l in &locations {
         let n = reduced_graph.add_node(*l);
