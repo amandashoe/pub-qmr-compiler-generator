@@ -322,6 +322,20 @@ struct OccupancyScratch {
     /// Gate ids already folded into `occupancy`, so repeated calls within the
     /// same step only process newly in-progress gates.
     folded: HashSet<usize>,
+    /// The algorithm-qubit + uncovered-magic-state locations for the most
+    /// recently seen map (see `refresh`'s doc comment for why this is safe
+    /// and worth caching), and the `Arc` allocation it was computed from.
+    ///
+    /// This holds a real `Arc` clone, not just its raw pointer: comparing
+    /// only a `*const QubitMap` saved from a *previous* call is an ABA hazard
+    /// — once every other handle to that allocation is dropped, the
+    /// allocator is free to reuse the same address for an unrelated,
+    /// completely different map, and a bare-pointer comparison would then
+    /// wrongly call it a cache hit. Keeping the `Arc` alive here means that
+    /// can never happen: as long as this field holds it, no other `Arc::new`
+    /// can ever receive that address.
+    cached_base: LocationSet,
+    cached_base_for: Option<Arc<QubitMap>>,
 }
 
 impl OccupancyScratch {
@@ -335,21 +349,40 @@ impl OccupancyScratch {
     /// any magic-state location the map doesn't otherwise cover (kept for
     /// parity with `blocked_locations`, though in practice magic states are
     /// always map entries), plus the locations of every in-progress gate.
+    ///
+    /// The first part — call it the "base" — depends only on `step.map`, not
+    /// on which gates are in progress. `max_step_all_orders` scores many
+    /// candidate steps per layer (once per permutation, or once per simulated
+    /// annealing iteration), and every one of them is built with
+    /// `map: Arc::clone(&self.map)` — the exact same allocation. Deriving the
+    /// base by scanning the whole map was showing up as the dominant cost
+    /// once per-candidate map cloning was removed (see the parent commit), so
+    /// this caches it by the map's `Arc` pointer and only rebuilds when that
+    /// pointer actually changes (a genuinely different map, e.g. a different
+    /// candidate transition, or a Move having changed qubit positions since
+    /// the last step). Pointer identity is exact here — it isn't a heuristic
+    /// — because it can only match when the `Arc` is the very same
+    /// allocation, which is only possible via `Arc::clone`.
     fn refresh(&mut self, step: &ScirStep, arch: &ScirArchitecture) -> &LocationSet {
         if step.implemented_gates.is_empty() {
-            self.occupancy.clear();
+            let cache_hit = self.cached_base_for.as_ref().is_some_and(|cached| Arc::ptr_eq(cached, &step.map));
+            if !cache_hit {
+                self.cached_base.clear();
+                for ps in step.map.values() {
+                    if ps.patch_type == PatchType::Algorithm {
+                        self.cached_base.insert(ps.location);
+                    }
+                }
+                let map_locs: LocationSet = step.map.values().map(|ps| ps.location).collect();
+                for &m in &arch.magic_state_qubits {
+                    if !map_locs.contains(&m) {
+                        self.cached_base.insert(m);
+                    }
+                }
+                self.cached_base_for = Some(Arc::clone(&step.map));
+            }
+            self.occupancy.copy_from(&self.cached_base);
             self.folded.clear();
-            for ps in step.map.values() {
-                if ps.patch_type == PatchType::Algorithm {
-                    self.occupancy.insert(ps.location);
-                }
-            }
-            let map_locs: LocationSet = step.map.values().map(|ps| ps.location).collect();
-            for &m in &arch.magic_state_qubits {
-                if !map_locs.contains(&m) {
-                    self.occupancy.insert(m);
-                }
-            }
         }
         for ig in step.in_progress.keys() {
             if self.folded.insert(ig.gate.id) {

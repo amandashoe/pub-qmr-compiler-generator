@@ -483,6 +483,16 @@ impl LocationSet {
     pub fn clear(&mut self) {
         self.bits.fill(false);
     }
+
+    /// Overwrites `self` with `other`'s contents, reusing `self`'s existing
+    /// allocation when it's already large enough instead of the fresh
+    /// allocation a plain `self.clone_from(other)` would do (derived `Clone`
+    /// doesn't specialize `clone_from` to reuse capacity, so it just clones
+    /// `other` and drops the old value).
+    pub fn copy_from(&mut self, other: &LocationSet) {
+        self.bits.resize(other.bits.len(), false);
+        self.bits.copy_from_slice(&other.bits);
+    }
 }
 
 impl FromIterator<Location> for LocationSet {
