@@ -237,6 +237,57 @@ mod tests {
         }
     }
 
+    /// `scir_solve_parallel_merge` deliberately skips reconciliation (see its doc
+    /// comment): every chunk and every re-solved seam starts from the same fixed
+    /// map, but a chunk's own internal routing can still relocate qubits via a
+    /// Move transition, so the concatenated result is not guaranteed to pass
+    /// `check_result` at chunk boundaries. What must still hold is that every
+    /// circuit gate is implemented exactly once — no gate lost or duplicated by
+    /// the split/re-solve/splice process — which this checks directly instead of
+    /// through the full checker.
+    #[test]
+    fn parallel_merge_solve_implements_every_gate_exactly_once() {
+        use crate::scir::scir_solve_parallel_merge;
+        let circ = extract_scmr_gates("../demo/3_17_13.qasm");
+        let arch = test_compact(circ.qubits.len());
+        let result = scir_solve_parallel_merge(&circ, &arch, 3, 2);
+        assert!(!result.steps.is_empty(), "parallel-merge result should have steps");
+
+        let mut seen: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+        for s in &result.steps {
+            for ig in &s.implemented_gates {
+                *seen.entry(ig.gate.id).or_insert(0) += 1;
+            }
+        }
+        for gate in &circ.gates {
+            match seen.get(&gate.id) {
+                Some(1) => {}
+                Some(n) => panic!("gate {} implemented {} times, expected exactly once", gate.id, n),
+                None => panic!("gate {} not implemented in parallel-merge result", gate.id),
+            }
+        }
+        assert_eq!(seen.len(), circ.gates.len(), "no extra gates should appear");
+    }
+
+    /// With `merge_layers == 0` this is pure per-chunk solve + concatenation
+    /// (FastLS's behavior when `routing_merge_layers == 0`) — same coverage
+    /// guarantee, exercised separately since it skips the boundary-circuit path
+    /// entirely.
+    #[test]
+    fn parallel_merge_solve_with_zero_merge_layers_implements_every_gate() {
+        use crate::scir::scir_solve_parallel_merge;
+        let circ = extract_scmr_gates("../demo/3_17_13.qasm");
+        let arch = test_compact(circ.qubits.len());
+        let result = scir_solve_parallel_merge(&circ, &arch, 4, 0);
+        let all_implemented: std::collections::HashSet<usize> = result.steps.iter()
+            .flat_map(|s| s.implemented_gates.iter().map(|ig| ig.gate.id))
+            .collect();
+        for gate in &circ.gates {
+            assert!(all_implemented.contains(&gate.id),
+                "gate {} not implemented with merge_layers=0", gate.id);
+        }
+    }
+
     /// Compute the location footprint of a gate op (at original step j) or move op
     /// (transition j → j+1), mirroring the flat-op logic in `compress_to_parallel_depth`.
     fn gate_op_locations(

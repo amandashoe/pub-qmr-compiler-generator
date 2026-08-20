@@ -2073,6 +2073,135 @@ pub fn scir_solve_chunked_alternating_with_map(
 
     combine_results(sequence)
 }
+
+/// Removes and returns the gates of `result`'s last `n` steps, shortening it in
+/// place to the steps before them. Mirrors FastLS's
+/// `routing.split_off(split_idx)` in `refine_route_edges`.
+fn take_tail_gates(result: &mut CompilerResult<ScirGateImplementation>, n: usize) -> Vec<Gate> {
+    let split_idx = result.steps.len().saturating_sub(n);
+    result.steps.split_off(split_idx)
+        .into_iter()
+        .flat_map(|s| s.implemented_gates.into_iter().map(|ig| ig.gate))
+        .collect()
+}
+
+/// Removes and returns the gates of `result`'s first `n` steps, shortening it
+/// in place to the steps after them. Mirrors FastLS's `routing.drain(..adjusted_layers)`.
+fn take_head_gates(result: &mut CompilerResult<ScirGateImplementation>, n: usize) -> Vec<Gate> {
+    result.steps.drain(..n.min(result.steps.len()))
+        .flat_map(|s| s.implemented_gates.into_iter().map(|ig| ig.gate))
+        .collect()
+}
+
+/// Solves `circ` by splitting it into `n_chunks` pieces (see `chunk_circuit`)
+/// and routing each independently, in parallel, from the same fixed map `m0` —
+/// then, if `merge_layers > 0`, re-solving the seam between each pair of
+/// adjacent chunks as one combined mini-circuit so gates near a chunk
+/// boundary can route together instead of being hard-partitioned by it.
+///
+/// This ports FastLS's `parallel_merge_routing` / `refine_route_edges`
+/// (`fastls/src/mapping.rs`, `fastls/src/routing/simulated_annealing.rs`),
+/// which chunks and stitches routing this way with no reconciliation step at
+/// all between chunks. That's sound for FastLS because its routing phase
+/// runs over an *already-fixed* qubit mapping: there's no Move-like
+/// transition in its routing search, so parallel chunks sharing one map can
+/// never drift out of sync with each other.
+///
+/// SCIR's search is not like that — `MoveGateDef` is a routing-time
+/// transition here, so a chunk's own internal routing can still relocate
+/// qubits away from `m0` before the next chunk (which also starts fresh from
+/// `m0`) begins. This function does not detect or correct that drift: it's a
+/// direct, first-pass port of FastLS's parallel-chunk-then-refine idea, not
+/// a claim that it's map-consistent for SCIR. `scir_solve_chunked*` already
+/// covers that (independent per-chunk solves reconciled back to `m0` via
+/// Move gates between chunks) — this is deliberately the other approach, to
+/// see how it compares before deciding whether reconciliation is worth
+/// keeping for the common case.
+pub fn scir_solve_parallel_merge(
+    circ: &Circuit,
+    arch: &ScirArchitecture,
+    n_chunks: usize,
+    merge_layers: usize,
+) -> CompilerResult<ScirGateImplementation> {
+    let m0 = random_alg_map(circ, arch);
+    scir_solve_parallel_merge_with_map(circ, arch, n_chunks, merge_layers, m0)
+}
+
+pub fn scir_solve_parallel_merge_with_map(
+    circ: &Circuit,
+    arch: &ScirArchitecture,
+    n_chunks: usize,
+    merge_layers: usize,
+    m0: QubitMap,
+) -> CompilerResult<ScirGateImplementation> {
+    let chunks = chunk_circuit(circ, n_chunks);
+
+    let mut results: Vec<CompilerResult<ScirGateImplementation>> = chunks
+        .par_iter()
+        .map(|chunk| {
+            let mut result = scir_solve_with_map(chunk, arch, &m0);
+            drain_in_progress(&mut result);
+            result
+        })
+        .collect();
+
+    if merge_layers == 0 || results.len() <= 1 {
+        return combine_results(results);
+    }
+
+    // One boundary circuit per seam between adjacent chunks, built from the
+    // tail gates of the chunk before it and the head gates of the chunk
+    // after it. `adjusted` is computed once per chunk (from its length
+    // *before* either extraction) and reused for both, exactly like FastLS's
+    // `adjusted_layers`: that's what keeps tail+head from ever trying to
+    // remove more steps than the chunk has.
+    let mut boundary_gates: Vec<Vec<Gate>> = vec![Vec::new(); results.len() - 1];
+    for i in 0..results.len() {
+        let adjusted = merge_layers.min(results[i].steps.len() / 2);
+        if i + 1 < results.len() {
+            boundary_gates[i].extend(take_tail_gates(&mut results[i], adjusted));
+        }
+        if i > 0 {
+            boundary_gates[i - 1].extend(take_head_gates(&mut results[i], adjusted));
+        }
+    }
+
+    let boundary_circuits: Vec<Circuit> = boundary_gates
+        .into_iter()
+        .map(|gates| {
+            let mut c = circuit_from_gates(&gates);
+            c.qubits = circ.qubits.clone();
+            c
+        })
+        .collect();
+
+    let merged: Vec<CompilerResult<ScirGateImplementation>> = boundary_circuits
+        .par_iter()
+        .map(|bc| {
+            let mut r = scir_solve_with_map(bc, arch, &m0);
+            drain_in_progress(&mut r);
+            r
+        })
+        .collect();
+
+    // Interleave: results[0], merged[0], results[1], merged[1], ..., results[last].
+    let mut sequence = Vec::with_capacity(results.len() + merged.len());
+    let mut results_iter = results.into_iter();
+    let mut merged_iter = merged.into_iter();
+    if let Some(first) = results_iter.next() {
+        sequence.push(first);
+    }
+    for m in merged_iter.by_ref() {
+        sequence.push(m);
+        if let Some(r) = results_iter.next() {
+            sequence.push(r);
+        }
+    }
+    debug_assert!(results_iter.next().is_none());
+
+    combine_results(sequence)
+}
+
 #[cfg(test)]
 mod l_route_tests {
     use super::*;

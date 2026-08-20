@@ -3,7 +3,8 @@ use mimalloc::MiMalloc;
 use builtin::scir::{
     compress_to_parallel_depth, default_registry, scir_random_map, scir_solve, scir_solve_chunked,
     scir_solve_chunked_alternating, scir_solve_chunked_alternating_with_map,
-    scir_solve_chunked_with_map, scir_solve_joint_optimize_parallel, scir_solve_par,
+    scir_solve_chunked_with_map, scir_solve_joint_optimize_parallel,
+    scir_solve_parallel_merge, scir_solve_parallel_merge_with_map, scir_solve_par,
     scir_transitions, ReconcileStrategy,
 };
 use clap::{Parser, ValueEnum};
@@ -24,6 +25,11 @@ enum Mode {
     JointOptimizePar,
     Chunked,
     ChunkedAlternating,
+    /// FastLS-style chunking: every chunk routes independently in parallel
+    /// from the same fixed map, with no reconciliation between chunks (see
+    /// `scir_solve_parallel_merge`'s doc comment for what that means and
+    /// doesn't guarantee for SCIR).
+    ParallelMerge,
 }
 
 #[derive(Clone, ValueEnum)]
@@ -42,6 +48,9 @@ struct Args {
     /// Number of chunks for chunked modes
     #[arg(long, default_value_t = 1)]
     chunks: usize,
+    /// Steps re-solved together at each chunk seam, for --mode parallel-merge
+    #[arg(long, default_value_t = 0)]
+    merge_layers: usize,
     /// Reconciliation strategy for chunked modes
     #[arg(long, value_enum, default_value_t = Reconcile::Reversal)]
     reconcile: Reconcile,
@@ -93,11 +102,16 @@ fn main() -> Result<(), IOError> {
             let m0 = scir_random_map(&circ, &arch, seed);
             scir_solve_chunked_alternating_with_map(&circ, &arch, args.chunks, reconcile, m0)
         }
+        (Mode::ParallelMerge, Some(seed)) => {
+            let m0 = scir_random_map(&circ, &arch, seed);
+            scir_solve_parallel_merge_with_map(&circ, &arch, args.chunks, args.merge_layers, m0)
+        }
         (Mode::Onepass, _) => scir_solve(&circ, &arch, h),
         (Mode::Parallel, _) => scir_solve_par(&circ, &arch),
         (Mode::JointOptimizePar, _) => scir_solve_joint_optimize_parallel(&circ, &arch),
         (Mode::Chunked, None) => scir_solve_chunked(&circ, &arch, args.chunks, reconcile),
         (Mode::ChunkedAlternating, None) => scir_solve_chunked_alternating(&circ, &arch, args.chunks, reconcile),
+        (Mode::ParallelMerge, None) => scir_solve_parallel_merge(&circ, &arch, args.chunks, args.merge_layers),
     };
 
     let pre_compress_steps = res.steps.len();
