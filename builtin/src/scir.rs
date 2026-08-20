@@ -9,6 +9,7 @@ use rand::Rng;
 
 use rayon::prelude::*;
 use once_cell::sync::OnceCell;
+use std::sync::Arc;
 use solver::topology::{LocationSet, Topology};
 use solver::{backend::{solve, solve_from_map, solve_joint_optimize_parallel, solve_parallel}, structures::*, utils::*};
 #[derive(Debug, Serialize, Clone)]
@@ -621,7 +622,7 @@ impl GateDef<ScirArchitecture, ScirGateImplementation> for MoveGateDef {
 
         let mut gates = Vec::new();
         let mut rng = rand::thread_rng();
-        for (qubit, ps) in &step.map {
+        for (qubit, ps) in step.map.iter() {
             if qubit.is_ancilla() || in_progress_qubits.contains(qubit) {
                 continue;
             }
@@ -880,7 +881,7 @@ pub fn compress_to_parallel_depth(
         if j < n - 1 {
             let mut locs = HashSet::default();
             let next = &result.steps[j + 1];
-            for (q, prev_ps) in &step.map {
+            for (q, prev_ps) in step.map.iter() {
                 if next.map.get(q).map(|ps| ps.location) != Some(prev_ps.location) {
                     locs.insert(prev_ps.location);
                     if let Some(ps) = next.map.get(q) { locs.insert(ps.location); }
@@ -1061,7 +1062,7 @@ pub fn reconcile_maps(
 
     let mut current = ScirStep {
         time: 0,
-        map: from.clone(),
+        map: Arc::new(from.clone()),
         implemented_gates: HashSet::default(),
         in_progress: HashMap::default(),
     };
@@ -1226,7 +1227,8 @@ fn rename_result(
     };
 
     let steps = result.steps.into_iter().map(|step| {
-        let map = step.map.into_iter().map(|(q, ps)| (rq(&q), ps)).collect();
+        let map: QubitMap = step.map.iter().map(|(q, ps)| (rq(q), ps.clone())).collect();
+        let map = Arc::new(map);
         let in_progress = step.in_progress.into_iter()
             .map(|(ig, t)| (rename_ig(ig), t)).collect();
         let implemented_gates = step.implemented_gates.into_iter()
@@ -1340,7 +1342,7 @@ fn reconcile_sabre(
 
     let mut current = ScirStep {
         time: 0,
-        map: from.clone(),
+        map: Arc::new(from.clone()),
         implemented_gates: HashSet::default(),
         in_progress: HashMap::default(),
     };
@@ -1887,7 +1889,7 @@ fn reverse_result(
 
     // Reversed maps: `pad` copies of the last (drained) map, then original steps reversed.
     let last_map = result.steps.last().unwrap().map.clone();
-    let rev_maps: Vec<QubitMap> = (0..pad)
+    let rev_maps: Vec<Arc<QubitMap>> = (0..pad)
         .map(|_| last_map.clone())
         .chain(result.steps.iter().rev().map(|s| s.map.clone()))
         .collect();
@@ -1985,7 +1987,7 @@ pub fn scir_solve_chunked_alternating_with_map(
         .collect();
 
     // Pre-extract odd chunk start maps before the stitching loop.
-    let odd_start_maps: Vec<Option<QubitMap>> = chunk_results.iter()
+    let odd_start_maps: Vec<Option<Arc<QubitMap>>> = chunk_results.iter()
         .enumerate()
         .map(|(i, r)| (i % 2 == 1).then(|| r.as_ref().unwrap().steps[0].map.clone()))
         .collect();

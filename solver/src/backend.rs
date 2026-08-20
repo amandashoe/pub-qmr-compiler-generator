@@ -264,7 +264,7 @@ fn route<
     }
     let mut step_0 = Step {
         time: 0,
-        map: initial_map,
+        map: Arc::new(initial_map),
         implemented_gates: HashSet::default(),
         in_progress: HashMap::default(),
     };
@@ -587,7 +587,7 @@ pub fn sabre_solve<
                 duration_fn,
                 map_effect_fn,
             );
-            map = res.steps.last().unwrap().map.clone();
+            map = (*res.steps.last().unwrap().map).clone();
         }
     }
     return route(
@@ -679,7 +679,7 @@ pub fn solve_with_cached_heuristic<
                 duration_fn,
                 map_effect_fn,
             );
-            map = res.steps.last().unwrap().map.clone();
+            map = (*res.steps.last().unwrap().map).clone();
         }
     }
     return route(

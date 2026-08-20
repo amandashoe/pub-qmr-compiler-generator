@@ -19,6 +19,7 @@ use std::ops::Mul;
 use std::ops::Sub;
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Hash, PartialEq, Eq, Clone, Copy, Debug, Serialize)]
 pub struct Qubit(isize);
@@ -492,7 +493,15 @@ pub trait GateDef<A: Architecture, I: GateImplementation> {
 #[derive(Clone, Debug, Serialize)]
 pub struct Step<T: GateImplementation> {
     pub time: usize,
-    pub map: QubitMap,
+    /// `map` is read (never mutated) by every gate-realization and
+    /// step-scoring call for the whole duration of one step's routing search
+    /// (see `max_step`'s precondition and `apply_completions` below, the only
+    /// place a step's map ever changes). `max_step_all_orders` scores many
+    /// candidate orderings per step and used to deep-clone the entire map —
+    /// effectively the whole grid — for every single one. `Rc` turns that
+    /// into a refcount bump; `apply_completions` uses `Rc::make_mut` for the
+    /// one place that does need to write to it.
+    pub map: Arc<QubitMap>,
     pub implemented_gates: HashSet<ImplementedGate<T>>,
     #[serde(serialize_with = "serialize_in_progress")]
     pub in_progress: HashMap<ImplementedGate<T>, usize>, // gate → finish_at (absolute elapsed time)
@@ -526,7 +535,12 @@ impl<G: GateImplementation> Step<G> {
         for ig in done {
             self.in_progress.remove(&ig);
             let effect = map_effect_fn(&ig.gate, &ig.implementation, &self.map);
-            self.map.extend(effect);
+            // The only site that ever writes to a step's map. `make_mut` clones
+            // the underlying `QubitMap` only if this `Rc` is actually shared at
+            // this point (it isn't, in every call path below — this always runs
+            // on a step that was just freshly constructed for `apply_completions`,
+            // before any candidate steps are cloned from it).
+            Arc::make_mut(&mut self.map).extend(effect);
         }
     }
 
@@ -575,7 +589,7 @@ impl<G: GateImplementation> Step<G> {
             for order in orders {
                 let mut step = Step {
                     time: self.time,
-                    map: self.map.clone(),
+                    map: Arc::clone(&self.map),
                     implemented_gates: HashSet::default(),
                     in_progress: self.in_progress.clone(),
                 };
@@ -595,7 +609,7 @@ impl<G: GateImplementation> Step<G> {
             let cost_function = |order: &Vec<Gate>| {
                 let mut step = Step {
                     time: self.time,
-                    map: self.map.clone(),
+                    map: Arc::clone(&self.map),
                     implemented_gates: HashSet::default(),
                     in_progress: self.in_progress.clone(),
                 };
@@ -617,7 +631,7 @@ impl<G: GateImplementation> Step<G> {
             );
             let mut step = Step {
                 time: self.time,
-                map: self.map.clone(),
+                map: Arc::clone(&self.map),
                 implemented_gates: HashSet::default(),
                 in_progress: self.in_progress.clone(),
             };
@@ -778,7 +792,7 @@ mod tests {
     }
 
     fn empty_step() -> Step<MockImpl> {
-        Step { time: 0, map: HashMap::default(), implemented_gates: HashSet::default(), in_progress: HashMap::default() }
+        Step { time: 0, map: Arc::new(HashMap::default()), implemented_gates: HashSet::default(), in_progress: HashMap::default() }
     }
 
     // ── Bell pair hardware math (Sinclair et al. numbers) ────────────────────

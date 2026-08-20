@@ -428,7 +428,7 @@ pub fn identity_application<T: GateImplementation>(step: &Step<T>) -> Step<T> {
     return Step {
         time: step.time,
         implemented_gates: HashSet::default(),
-        map: step.map.clone(),
+        map: std::sync::Arc::clone(&step.map),
         in_progress: step.in_progress.clone(),
     };
 }

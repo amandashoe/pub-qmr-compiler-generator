@@ -116,7 +116,7 @@ fn check_map_transition<T>(
     T: Transition<ScirGateImplementation, ScirArchitecture>,
 {
     // Start from the current map and apply gate effects for gates completed this step.
-    let mut expected_map = step.map.clone();
+    let mut expected_map = (*step.map).clone();
     let completed: Vec<_> = step.implemented_gates.iter().cloned().collect();
     crate::scir::apply_map_effects(&mut expected_map, &completed, registry);
 
@@ -124,7 +124,7 @@ fn check_map_transition<T>(
     let intermediate_step = {
         let pre_transition = ScirStep {
             time: step.time,
-            map: expected_map,
+            map: std::sync::Arc::new(expected_map),
             implemented_gates: step.implemented_gates.clone(),
             in_progress: step.in_progress.clone(),
         };
@@ -146,7 +146,7 @@ fn check_map_transition<T>(
     };
 
     // Apply map effects for any in_progress gates that finish by next_step.time.
-    let mut expected_map = intermediate_step.map.clone();
+    let mut expected_map = (*intermediate_step.map).clone();
     let deferred_done: Vec<_> = intermediate_step.in_progress.iter()
         .filter(|(_, &finish_at)| finish_at <= next_step.time)
         .map(|(ig, _)| ig.clone())
@@ -262,7 +262,7 @@ mod tests {
         use std::collections::HashSet;
         let mut locs = HashSet::default();
         let (prev, next) = (&result.steps[src_step], &result.steps[src_step + 1]);
-        for (q, prev_ps) in &prev.map {
+        for (q, prev_ps) in prev.map.iter() {
             if next.map.get(q).map(|ps| ps.location) != Some(prev_ps.location) {
                 locs.insert(prev_ps.location);
                 if let Some(ps) = next.map.get(q) { locs.insert(ps.location); }
