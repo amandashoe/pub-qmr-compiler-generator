@@ -295,6 +295,97 @@ pub fn shortest_path_into(
     true
 }
 
+/// Like [`shortest_path_into`], but `blocked` is a persistent bitmap checked
+/// directly during traversal, instead of a location list stamped into scratch
+/// before the search starts.
+///
+/// `shortest_path_into` costs `O(blocked.len())` per call no matter how much of
+/// the grid the search actually visits, because it has to stamp every blocked
+/// location into scratch first. That is fine when `blocked` is rebuilt fresh
+/// each call, but a caller that already maintains a live occupancy bitmap
+/// across many searches (e.g. routing every gate in a step against the same,
+/// incrementally-updated set of occupied locations) should query it directly
+/// instead of re-flattening it into a list every time.
+pub fn shortest_path_masked(
+    topology: &Topology,
+    starts: &[Location],
+    ends: &[Location],
+    blocked: &LocationSet,
+    scratch: &mut PathScratch,
+    out: &mut Vec<Location>,
+) -> bool {
+    out.clear();
+    scratch.begin(topology.len());
+
+    let is_blocked = |id: NodeId| blocked.contains(&topology.location(id));
+
+    let mut any_goal = false;
+    for loc in ends {
+        if let Some(id) = topology.id(*loc) {
+            if !is_blocked(id) {
+                scratch.goal[id as usize] = scratch.generation;
+                any_goal = true;
+            }
+        }
+    }
+    if !any_goal {
+        return false;
+    }
+
+    // Seed every unblocked start. A start that is itself a goal wins outright.
+    let mut found = NO_NODE;
+    for loc in starts {
+        let Some(id) = topology.id(*loc) else { continue };
+        if is_blocked(id) || scratch.is_visited(id) {
+            continue;
+        }
+        scratch.visited[id as usize] = scratch.generation;
+        scratch.came_from[id as usize] = NO_NODE;
+        if scratch.is_goal(id) {
+            found = id;
+            break;
+        }
+        scratch.queue.push(id);
+    }
+
+    if found == NO_NODE {
+        let mut head = 0;
+        'search: while head < scratch.queue.len() {
+            let current = scratch.queue[head];
+            head += 1;
+
+            for &next in topology.neighbors(current) {
+                if scratch.is_visited(next) || is_blocked(next) {
+                    continue;
+                }
+                scratch.visited[next as usize] = scratch.generation;
+                scratch.came_from[next as usize] = current;
+                if scratch.is_goal(next) {
+                    found = next;
+                    break 'search;
+                }
+                scratch.queue.push(next);
+            }
+        }
+    }
+
+    if found == NO_NODE {
+        return false;
+    }
+
+    let mut current = found;
+    loop {
+        out.push(topology.location(current));
+        let previous = scratch.came_from[current as usize];
+        if previous == NO_NODE {
+            break;
+        }
+        current = previous;
+    }
+    out.reverse();
+    true
+}
+
 /// True when `path` is a valid simple path from a location in `starts` to one
 /// in `ends` that avoids every location in `blocked`.
 ///
@@ -385,6 +476,12 @@ impl LocationSet {
     #[inline]
     pub fn is_empty(&self) -> bool {
         !self.bits.iter().any(|b| *b)
+    }
+
+    /// Resets every bit to unset, keeping the allocation for reuse.
+    #[inline]
+    pub fn clear(&mut self) {
+        self.bits.fill(false);
     }
 }
 
@@ -598,5 +695,81 @@ mod tests {
             &mut scratch,
             &mut path,
         ));
+    }
+
+    #[test]
+    fn masked_search_matches_stamped_search() {
+        let topology = Topology::from_graph(&grid(3, 3));
+        let mut scratch = PathScratch::new(topology.len());
+        let (mut stamped, mut masked) = (Vec::new(), Vec::new());
+
+        let blocked_set: LocationSet = [Location::new(1)].into_iter().collect();
+        assert!(shortest_path_into(
+            &topology,
+            &[Location::new(0)],
+            &[Location::new(2)],
+            &[Location::new(1)],
+            &mut scratch,
+            &mut stamped,
+        ));
+        assert!(shortest_path_masked(
+            &topology,
+            &[Location::new(0)],
+            &[Location::new(2)],
+            &blocked_set,
+            &mut scratch,
+            &mut masked,
+        ));
+        assert_eq!(stamped, masked);
+    }
+
+    #[test]
+    fn masked_search_respects_blocked_endpoints() {
+        let topology = Topology::from_graph(&grid(3, 3));
+        let mut scratch = PathScratch::new(topology.len());
+        let mut path = Vec::new();
+
+        let blocked_end: LocationSet = [Location::new(2)].into_iter().collect();
+        assert!(!shortest_path_masked(
+            &topology,
+            &[Location::new(0)],
+            &[Location::new(2)],
+            &blocked_end,
+            &mut scratch,
+            &mut path,
+        ));
+        assert!(path.is_empty());
+
+        let blocked_start: LocationSet = [Location::new(0)].into_iter().collect();
+        assert!(!shortest_path_masked(
+            &topology,
+            &[Location::new(0)],
+            &[Location::new(2)],
+            &blocked_start,
+            &mut scratch,
+            &mut path,
+        ));
+    }
+
+    #[test]
+    fn masked_search_reuses_scratch_across_generations() {
+        // Regression check for a scratch/generation bug: run several masked
+        // searches with different blocked sets on the same scratch buffer and
+        // confirm each call only sees its own blocked set, not a stale one.
+        let topology = Topology::from_graph(&grid(3, 3));
+        let mut scratch = PathScratch::new(topology.len());
+        let mut path = Vec::new();
+
+        let none: LocationSet = LocationSet::default();
+        let block_middle: LocationSet = [Location::new(1)].into_iter().collect();
+
+        assert!(shortest_path_masked(&topology, &[Location::new(0)], &[Location::new(2)], &none, &mut scratch, &mut path));
+        assert_eq!(path.len(), 3);
+
+        assert!(shortest_path_masked(&topology, &[Location::new(0)], &[Location::new(2)], &block_middle, &mut scratch, &mut path));
+        assert_eq!(path.len(), 5);
+
+        assert!(shortest_path_masked(&topology, &[Location::new(0)], &[Location::new(2)], &none, &mut scratch, &mut path));
+        assert_eq!(path.len(), 3);
     }
 }

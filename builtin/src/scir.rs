@@ -289,6 +289,206 @@ fn blocked_locations(step: &ScirStep, arch: &ScirArchitecture) -> Vec<Location> 
     blocked
 }
 
+thread_local! {
+    /// Occupancy for the step currently being routed, reused across every gate
+    /// realization within `max_step`/`max_step_all_orders`.
+    ///
+    /// `blocked_locations` recomputes "which locations are occupied" from
+    /// scratch on every call — an `O(grid)` scan of the whole map — and
+    /// `shortest_path` then re-stamps that whole list into its own scratch
+    /// before searching. Both costs are paid once per gate, per candidate
+    /// order, even though almost none of that state changes gate-to-gate
+    /// within one step: `step.map` is fixed for the duration of `max_step`
+    /// (see its `assert!(self.implemented_gates.is_empty())` precondition —
+    /// every fresh call starts with zero gates realized), and the only thing
+    /// that grows as gates are placed is `step.in_progress`.
+    ///
+    /// So instead this tracks occupancy as a persistent bitmap: rebuilt from
+    /// `step.map` once when a fresh step starts routing (signalled by
+    /// `implemented_gates` being empty), then updated by folding in each
+    /// newly in-progress gate's locations as it appears — including any
+    /// gates already in progress before this step began (T gates and moves
+    /// that take more than one step to finish).
+    static OCCUPANCY_SCRATCH: std::cell::RefCell<OccupancyScratch> =
+        std::cell::RefCell::new(OccupancyScratch::default());
+}
+
+#[derive(Default)]
+struct OccupancyScratch {
+    /// Locations currently blocked: every algorithm-qubit location, plus any
+    /// ancilla location occupied by a gate that's mid-flight.
+    occupancy: LocationSet,
+    /// Gate ids already folded into `occupancy`, so repeated calls within the
+    /// same step only process newly in-progress gates.
+    folded: HashSet<usize>,
+}
+
+impl OccupancyScratch {
+    /// Refreshes and returns this step's occupancy bitmap.
+    ///
+    /// Matches `blocked_locations`'s semantics exactly (see that function):
+    /// a location is blocked unless it's a currently-idle ancilla. Since every
+    /// map location is either an algorithm qubit's location or an ancilla
+    /// placeholder, and ancilla locations occupied by in-progress gates are
+    /// exactly the non-idle ones, that reduces to: algorithm-qubit locations,
+    /// any magic-state location the map doesn't otherwise cover (kept for
+    /// parity with `blocked_locations`, though in practice magic states are
+    /// always map entries), plus the locations of every in-progress gate.
+    fn refresh(&mut self, step: &ScirStep, arch: &ScirArchitecture) -> &LocationSet {
+        if step.implemented_gates.is_empty() {
+            self.occupancy.clear();
+            self.folded.clear();
+            for ps in step.map.values() {
+                if ps.patch_type == PatchType::Algorithm {
+                    self.occupancy.insert(ps.location);
+                }
+            }
+            let map_locs: LocationSet = step.map.values().map(|ps| ps.location).collect();
+            for &m in &arch.magic_state_qubits {
+                if !map_locs.contains(&m) {
+                    self.occupancy.insert(m);
+                }
+            }
+        }
+        for ig in step.in_progress.keys() {
+            if self.folded.insert(ig.gate.id) {
+                for &loc in &ig.implementation.ancillae {
+                    self.occupancy.insert(loc);
+                }
+                for q in &ig.gate.qubits {
+                    if let Some(ps) = step.map.get(q) {
+                        self.occupancy.insert(ps.location);
+                    }
+                }
+            }
+        }
+        &self.occupancy
+    }
+}
+
+/// A straight or single-bend route between two grid locations, checked
+/// against `occupancy` directly — no graph traversal.
+///
+/// Ported from FastLS's `l_route`: on a physical grid, most CX realizations
+/// are a straight line or an L-shaped detour around one obstacle, so trying
+/// those first lets the common case skip the BFS in `shortest_path_masked`
+/// entirely. Returns `None` if none of the four candidate shapes (straight,
+/// or either order of the two L-shaped corners) is fully clear; the caller
+/// then falls back to full BFS, which still finds a path via a longer or more
+/// complex route if one exists.
+fn l_route(occupancy: &LocationSet, width: usize, start: Location, end: Location) -> Option<Vec<Location>> {
+    let w = width;
+    let (sx, sy) = (start.get_index() % w, start.get_index() / w);
+    let (ex, ey) = (end.get_index() % w, end.get_index() / w);
+
+    let clear_horizontal = |y: usize, x0: usize, x1: usize| (x0..=x1).all(|x| !occupancy.contains(&Location::new(y * w + x)));
+    let clear_vertical = |x: usize, y0: usize, y1: usize| (y0..=y1).all(|y| !occupancy.contains(&Location::new(y * w + x)));
+
+    let (x_lo, x_hi) = (sx.min(ex), sx.max(ex));
+    let (y_lo, y_hi) = (sy.min(ey), sy.max(ey));
+
+    if sy == ey {
+        if !clear_horizontal(sy, x_lo, x_hi) {
+            return None;
+        }
+        let route: Vec<Location> = (x_lo..=x_hi).map(|x| Location::new(sy * w + x)).collect();
+        return Some(if sx > ex { route.into_iter().rev().collect() } else { route });
+    }
+    if sx == ex {
+        if !clear_vertical(sx, y_lo, y_hi) {
+            return None;
+        }
+        let route: Vec<Location> = (y_lo..=y_hi).map(|y| Location::new(y * w + sx)).collect();
+        return Some(if sy > ey { route.into_iter().rev().collect() } else { route });
+    }
+
+    // Upper L: horizontal along the start's row to the corner (ex, sy), then
+    // vertical up the end's column.
+    if clear_horizontal(sy, x_lo, x_hi) && clear_vertical(ex, y_lo, y_hi) {
+        let mut route = Vec::with_capacity(x_hi - x_lo + y_hi - y_lo + 1);
+        if sx < ex {
+            route.extend((sx..=ex).map(|x| Location::new(sy * w + x)));
+        } else {
+            route.extend((ex..=sx).rev().map(|x| Location::new(sy * w + x)));
+        }
+        if sy < ey {
+            route.extend(((sy + 1)..=ey).map(|y| Location::new(y * w + ex)));
+        } else {
+            route.extend((ey..sy).rev().map(|y| Location::new(y * w + ex)));
+        }
+        return Some(route);
+    }
+
+    // Lower L: vertical along the start's column to the corner (sx, ey), then
+    // horizontal across to the end.
+    if clear_vertical(sx, y_lo, y_hi) && clear_horizontal(ey, x_lo, x_hi) {
+        let mut route = Vec::with_capacity(x_hi - x_lo + y_hi - y_lo + 1);
+        if sy < ey {
+            route.extend((sy..=ey).map(|y| Location::new(y * w + sx)));
+        } else {
+            route.extend((ey..=sy).rev().map(|y| Location::new(y * w + sx)));
+        }
+        if sx < ex {
+            route.extend(((sx + 1)..=ex).map(|x| Location::new(ey * w + x)));
+        } else {
+            route.extend((ex..sx).rev().map(|x| Location::new(ey * w + x)));
+        }
+        return Some(route);
+    }
+
+    None
+}
+
+/// Tries [`l_route`] for every (start, end) pair — at most 2×2, since a grid
+/// location has at most two vertical and two horizontal neighbours.
+fn double_l_route(occupancy: &LocationSet, width: usize, starts: &[Location], ends: &[Location]) -> Option<Vec<Location>> {
+    starts.iter().find_map(|&s| ends.iter().find_map(|&e| l_route(occupancy, width, s, e)))
+}
+
+/// Finds a route for a CX realization: tries a straight or single-bend path
+/// first (see [`double_l_route`]), then falls back to full BFS.
+///
+/// FastLS applies this shortcut only to CX (its two-qubit gate) and not to
+/// single-qubit T-gate routing to a magic state, since a T gate's candidate
+/// ends span every magic-state location's neighbours — not bounded to 2 — so
+/// trying every combination isn't the same cheap shortcut. `TGateDef` below
+/// keeps using [`shortest_realization_path`] directly.
+fn cx_realization_path(step: &ScirStep, arch: &ScirArchitecture, starts: &[Location], ends: &[Location]) -> Option<Vec<Location>> {
+    let fast = OCCUPANCY_SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        let occupancy = scratch.refresh(step, arch);
+        double_l_route(occupancy, arch.width, starts, ends)
+    });
+    fast.or_else(|| shortest_realization_path(step, arch, starts, ends))
+}
+
+/// Finds the shortest path for a CX/T realization using the incrementally
+/// maintained occupancy bitmap, rather than recomputing and re-stamping the
+/// blocked set from scratch on every call. See [`OCCUPANCY_SCRATCH`].
+fn shortest_realization_path(
+    step: &ScirStep,
+    arch: &ScirArchitecture,
+    starts: &[Location],
+    ends: &[Location],
+) -> Option<Vec<Location>> {
+    let mut path = Vec::new();
+    let found = OCCUPANCY_SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
+        let blocked = scratch.refresh(step, arch);
+        solver::utils::with_path_scratch(|path_scratch| {
+            solver::topology::shortest_path_masked(
+                arch.topology(),
+                starts,
+                ends,
+                blocked,
+                path_scratch,
+                &mut path,
+            )
+        })
+    });
+    found.then_some(path)
+}
+
 fn free_ancilla_neighbors(loc: Location, arch: &ScirArchitecture, free_ancilla: &LocationSet) -> Vec<Location> {
     let topology = arch.topology();
     let Some(id) = topology.id(loc) else {
@@ -314,11 +514,14 @@ impl GateDef<ScirArchitecture, ScirGateImplementation> for CxGateDef {
         arch: &ScirArchitecture,
         gate: &Gate,
     ) -> Box<dyn Iterator<Item = ScirGateImplementation>> {
-        let blocked = blocked_locations(step, arch);
         let (cpos, tpos) = (step.map[&gate.qubits[0]].location, step.map[&gate.qubits[1]].location);
         let starts = vertical_neighbors(cpos, arch.width, arch.height);
         let ends = horizontal_neighbors(tpos, arch.width);
-        Box::new(shortest_path(arch, starts, ends, blocked).into_iter().map(|p| ScirGateImplementation { ancillae: p }))
+        Box::new(
+            cx_realization_path(step, arch, &starts, &ends)
+                .into_iter()
+                .map(|p| ScirGateImplementation { ancillae: p }),
+        )
     }
 
     fn is_valid_realization(&self, step: &ScirStep, arch: &ScirArchitecture, gate: &Gate, implementation: &ScirGateImplementation) -> bool {
@@ -342,15 +545,18 @@ impl GateDef<ScirArchitecture, ScirGateImplementation> for TGateDef {
         arch: &ScirArchitecture,
         gate: &Gate,
     ) -> Box<dyn Iterator<Item = ScirGateImplementation>> {
-        let blocked = blocked_locations(step, arch);
         let pos = step.map[&gate.qubits[0]].location;
         let starts = vertical_neighbors(pos, arch.width, arch.height);
-        let ends = arch
+        let ends: Vec<Location> = arch
             .magic_state_qubits
             .iter()
             .flat_map(|&m| horizontal_neighbors(m, arch.width))
             .collect();
-        Box::new(shortest_path(arch, starts, ends, blocked).into_iter().map(|p| ScirGateImplementation { ancillae: p }))
+        Box::new(
+            shortest_realization_path(step, arch, &starts, &ends)
+                .into_iter()
+                .map(|p| ScirGateImplementation { ancillae: p }),
+        )
     }
 
     fn is_valid_realization(&self, step: &ScirStep, arch: &ScirArchitecture, gate: &Gate, implementation: &ScirGateImplementation) -> bool {
@@ -1831,4 +2037,119 @@ pub fn scir_solve_chunked_alternating_with_map(
     }
 
     combine_results(sequence)
+}
+#[cfg(test)]
+mod l_route_tests {
+    use super::*;
+
+    #[test]
+    fn straight_line_when_clear() {
+        let occ = LocationSet::default();
+        let path = l_route(&occ, 5, Location::new(0), Location::new(4)).expect("clear row");
+        assert_eq!(path, vec![Location::new(0), Location::new(1), Location::new(2), Location::new(3), Location::new(4)]);
+    }
+
+    #[test]
+    fn none_when_row_blocked_and_no_l_available() {
+        // 1-row grid: no L-shaped detour is possible, so a block on the only
+        // row must return None (BFS then also finds nothing).
+        let mut occ = LocationSet::default();
+        occ.insert(Location::new(2));
+        assert!(l_route(&occ, 5, Location::new(0), Location::new(4)).is_none());
+    }
+
+    #[test]
+    fn l_shaped_detour_around_a_blocked_row() {
+        // 3-wide grid (row0 = 0,1,2; row1 = 3,4,5). Blocking the middle of
+        // row0 rules out the "upper L" (which routes along row0 first) but
+        // leaves the "lower L" (down column 0, then across row1) clear.
+        let width = 3;
+        let mut occ = LocationSet::default();
+        occ.insert(Location::new(1));
+        let path = l_route(&occ, width, Location::new(0), Location::new(5)).expect("lower L should be clear");
+        assert_eq!(path, vec![Location::new(0), Location::new(3), Location::new(4), Location::new(5)]);
+        for loc in &path {
+            assert!(!occ.contains(loc));
+        }
+    }
+
+    #[test]
+    fn none_when_neither_l_shape_is_clear() {
+        let width = 3;
+        let mut occ = LocationSet::default();
+        occ.insert(Location::new(1)); // blocks the upper L's row0 segment
+        occ.insert(Location::new(3)); // blocks the lower L's column segment
+        assert!(l_route(&occ, width, Location::new(0), Location::new(5)).is_none());
+    }
+
+    #[test]
+    fn matches_bfs_length_when_both_find_a_path() {
+        use solver::topology::{shortest_path_masked, PathScratch, Topology};
+        use petgraph::graph::Graph;
+
+        let width = 6usize;
+        let height = 6usize;
+        let mut g = Graph::new();
+        let mut ids = vec![];
+        for i in 0..width * height {
+            ids.push(g.add_node(Location::new(i)));
+        }
+        for y in 0..height {
+            for x in 0..width {
+                let v = ids[y * width + x];
+                if x + 1 < width { g.add_edge(v, ids[y * width + x + 1], ()); }
+                if y + 1 < height { g.add_edge(v, ids[(y + 1) * width + x], ()); }
+            }
+        }
+        let topology = Topology::from_graph(&g);
+        let mut scratch = PathScratch::new(topology.len());
+
+        let mut occ = LocationSet::default();
+        for &blocked in &[7usize, 13, 19] {
+            occ.insert(Location::new(blocked));
+        }
+
+        let start = Location::new(0);
+        let end = Location::new(width * height - 1);
+
+        let mut bfs_path = Vec::new();
+        let bfs_found = shortest_path_masked(&topology, &[start], &[end], &occ, &mut scratch, &mut bfs_path);
+
+        match l_route(&occ, width, start, end) {
+            Some(fast_path) => {
+                assert!(bfs_found);
+                assert_eq!(fast_path.len(), bfs_path.len(), "l_route must never find a longer path than BFS");
+                for loc in &fast_path {
+                    assert!(!occ.contains(loc));
+                }
+            }
+            None => {
+                // l_route only covers 4 shapes; BFS may still find a longer
+                // detour. Nothing to assert beyond "no false positive", which
+                // the Some branch above already covers.
+            }
+        }
+    }
+
+    #[test]
+    fn double_l_route_finds_a_working_pair() {
+        let occ = LocationSet::default();
+        let starts = vec![Location::new(0), Location::new(5)];
+        let ends = vec![Location::new(9), Location::new(4)];
+        let path = double_l_route(&occ, 5, &starts, &ends).expect("some pair should connect on an empty grid");
+        assert!(starts.contains(path.first().unwrap()));
+        assert!(ends.contains(path.last().unwrap()));
+    }
+
+    #[test]
+    fn double_l_route_none_when_every_pair_is_blocked() {
+        // Single row: the sy==ey branch never falls back to an L shape, so
+        // blocking the only cell between every start and every end leaves no
+        // candidate pair with a route.
+        let mut occ = LocationSet::default();
+        occ.insert(Location::new(2));
+        let starts = vec![Location::new(0), Location::new(1)];
+        let ends = vec![Location::new(3), Location::new(4)];
+        assert!(double_l_route(&occ, 5, &starts, &ends).is_none());
+    }
 }

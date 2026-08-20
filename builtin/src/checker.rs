@@ -243,7 +243,7 @@ mod tests {
         result: &CompilerResult<ScirGateImplementation>,
         step_idx: usize,
     ) -> std::collections::HashSet<solver::structures::Location> {
-        use rustc_hash::FxHashSet as HashSet;
+        use std::collections::HashSet;
         let mut locs = HashSet::default();
         let step = &result.steps[step_idx];
         for ig in &step.implemented_gates {
@@ -259,7 +259,7 @@ mod tests {
         result: &CompilerResult<ScirGateImplementation>,
         src_step: usize,
     ) -> std::collections::HashSet<solver::structures::Location> {
-        use rustc_hash::FxHashSet as HashSet;
+        use std::collections::HashSet;
         let mut locs = HashSet::default();
         let (prev, next) = (&result.steps[src_step], &result.steps[src_step + 1]);
         for (q, prev_ps) in &prev.map {
@@ -300,7 +300,7 @@ mod tests {
         compressed: &CompilerResult<ScirGateImplementation>,
         arch: &crate::scir::ScirArchitecture,
     ) {
-        use rustc_hash::FxHashSet as HashSet;
+        use std::collections::HashSet;
         use crate::scir::{default_registry, scir_transitions};
         use solver::structures::Location;
         let registry = default_registry();
