@@ -295,7 +295,56 @@ fn route<
     }
     current_circ.remove_gates(&(step_0.gates()));
     steps.push(step_0);
+    // The greedy walk can fall into a basin: a set of map configurations where no
+    // single transition makes any front-layer gate implementable, and escape requires
+    // a multi-move excursion through worse-cost states that a one-step-lookahead
+    // search will never take. Random tie-breaking alone does not get out — a trapped
+    // search was observed taking 270k+ steps (~40s) at a fixed remaining-gate count
+    // without implementing anything. When no gate has been implemented for
+    // STALL_KICK_THRESHOLD consecutive steps, take a short burst of cost-blind random
+    // transitions to jump elsewhere in the configuration space, doubling the burst
+    // length (up to STALL_KICK_MAX_LEN) each time the stall repeats. Healthy searches
+    // implement gates every few steps and never come near the threshold, so their
+    // behaviour is completely unchanged.
+    const STALL_KICK_THRESHOLD: usize = 500;
+    const STALL_KICK_INITIAL_LEN: usize = 20;
+    const STALL_KICK_MAX_LEN: usize = 320;
+    let mut steps_since_progress = 0usize;
+    let mut kick_len = STALL_KICK_INITIAL_LEN;
     while current_circ.gates.len() > 0 {
+        if steps_since_progress >= STALL_KICK_THRESHOLD {
+            let mut progressed = false;
+            for _ in 0..kick_len {
+                let last = steps.last().unwrap();
+                let mut options: Vec<R> = transitions(last).into_iter().collect();
+                if options.is_empty() {
+                    break;
+                }
+                let trans = options.swap_remove(rand::random_range(..options.len()));
+                let mut next_step = trans.apply(last);
+                next_step.apply_completions(map_effect_fn);
+                // Still grab anything that happens to become implementable mid-kick;
+                // the cheap first-found variant is enough here.
+                let executable = current_circ.get_front_layer();
+                next_step.max_step(&executable, arch, &implement_gate, duration_fn, map_effect_fn);
+                current_circ.remove_gates(&next_step.gates());
+                progressed = !next_step.implemented_gates.is_empty();
+                cost += step_cost(&next_step, arch);
+                cost += trans.cost(arch);
+                trans_taken.push(trans.repr());
+                steps.push(next_step);
+                if progressed {
+                    break;
+                }
+            }
+            steps_since_progress = 0;
+            kick_len = if progressed {
+                STALL_KICK_INITIAL_LEN
+            } else {
+                (kick_len * 2).min(STALL_KICK_MAX_LEN)
+            };
+            continue;
+        }
         let last = steps.last().unwrap();
         let best = find_best_next_step(
             &current_circ,
@@ -313,6 +362,12 @@ fn route<
         );
         match best {
             Some((s, trans, _b)) => {
+                if s.implemented_gates.is_empty() {
+                    steps_since_progress += 1;
+                } else {
+                    steps_since_progress = 0;
+                    kick_len = STALL_KICK_INITIAL_LEN;
+                }
                 current_circ.remove_gates(&s.gates());
                 cost += step_cost(&s, arch);
                 steps.push(s);
