@@ -4,8 +4,8 @@ use builtin::scir::{
     compress_to_parallel_depth, default_registry, scir_random_map, scir_solve, scir_solve_chunked,
     scir_solve_chunked_alternating, scir_solve_chunked_alternating_with_map,
     scir_solve_chunked_with_map, scir_solve_joint_optimize_parallel,
-    scir_solve_parallel_merge, scir_solve_parallel_merge_with_map, scir_solve_par,
-    scir_transitions, ReconcileStrategy,
+    scir_solve_parallel_merge, scir_solve_parallel_merge_streaming,
+    scir_solve_parallel_merge_with_map, scir_solve_par, scir_transitions, ReconcileStrategy,
 };
 use builtin::scir::ScirGateImplementation;
 use clap::{Parser, ValueEnum};
@@ -81,6 +81,12 @@ struct Args {
     /// Fix the initial qubit mapping seed (for reproducible / fair comparisons)
     #[arg(long)]
     seed: Option<u64>,
+    /// Stream the result JSON to --output as it is produced instead of holding the
+    /// whole result in memory. parallel-merge only; incompatible with --check and
+    /// --depth (both need the full result loaded — run them on the written file's
+    /// content separately if needed).
+    #[arg(long, default_value_t = false)]
+    stream: bool,
 }
 
 /// The search allocates heavily (map clones, per-step candidate sets); the
@@ -103,6 +109,40 @@ fn main() -> Result<(), IOError> {
         Reconcile::Maps => ReconcileStrategy::Maps,
         Reconcile::Sabre => ReconcileStrategy::Sabre,
     };
+
+    if args.stream {
+        if !matches!(args.mode, Mode::ParallelMerge) {
+            eprintln!("--stream is only supported with --mode parallel-merge");
+            std::process::exit(2);
+        }
+        if args.check || args.depth {
+            eprintln!("--stream is incompatible with --check and --depth (they need the full result in memory)");
+            std::process::exit(2);
+        }
+        let Some(path) = &args.output else {
+            eprintln!("--stream requires --output <path>");
+            std::process::exit(2);
+        };
+        let m0 = match args.seed {
+            Some(seed) => scir_random_map(&circ, &arch, seed),
+            None => builtin::scir::scir_random_alg_map(&circ, &arch),
+        };
+        let file = std::fs::File::create(path).expect("failed to create output file");
+        let summary = scir_solve_parallel_merge_streaming(
+            &circ,
+            &arch,
+            args.chunks,
+            args.merge_layers,
+            m0,
+            std::io::BufWriter::new(file),
+        )
+        .expect("streaming solve failed");
+        eprintln!(
+            "streamed {} steps, {} transitions, pre_compress_depth={}",
+            summary.steps, summary.transitions, summary.pre_compress_depth
+        );
+        return Ok(());
+    }
 
     let h = !args.no_heuristic;
     let mut res = match (args.mode, args.seed) {

@@ -21,7 +21,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
-#[derive(Hash, PartialEq, Eq, Clone, Copy, Debug, Serialize)]
+#[derive(Hash, PartialEq, Eq, Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Qubit(isize);
 impl Qubit {
     pub fn new(i: usize) -> Self {
@@ -128,7 +128,7 @@ impl Div<usize> for Location {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BoundaryType {
     X,
     Z,
@@ -143,13 +143,13 @@ impl BoundaryType {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PatchType {
     Algorithm,
     Ancilla,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PatchState {
     pub location: Location,
     pub patch_type: PatchType,
@@ -183,7 +183,7 @@ impl Location {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PauliTerm {
     PauliI,
     PauliX,
@@ -191,7 +191,7 @@ pub enum PauliTerm {
     PauliZ,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Operation {
     CX,
     T,
@@ -205,7 +205,7 @@ pub enum Operation {
         axis: Vec<PauliTerm>,
     },
 }
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GateType {
     CX,
     T,
@@ -214,7 +214,7 @@ pub enum GateType {
     PauliMeasurement,
 }
 
-#[derive(Clone, Debug, Eq, Hash, Serialize)]
+#[derive(Clone, Debug, Eq, Hash, Serialize, Deserialize)]
 pub struct Gate {
     pub operation: Operation,
     pub qubits: Vec<Qubit>,
@@ -490,7 +490,7 @@ pub trait GateDef<A: Architecture, I: GateImplementation> {
     }
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Step<T: GateImplementation> {
     pub time: usize,
     /// `map` is read (never mutated) by every gate-realization and
@@ -503,7 +503,7 @@ pub struct Step<T: GateImplementation> {
     /// one place that does need to write to it.
     pub map: Arc<QubitMap>,
     pub implemented_gates: HashSet<ImplementedGate<T>>,
-    #[serde(serialize_with = "serialize_in_progress")]
+    #[serde(serialize_with = "serialize_in_progress", deserialize_with = "deserialize_in_progress")]
     pub in_progress: HashMap<ImplementedGate<T>, usize>, // gate → finish_at (absolute elapsed time)
 }
 
@@ -523,6 +523,20 @@ where
     seq.end()
 }
 
+/// Inverse of `serialize_in_progress`: a sequence of `(gate, finish_at)` pairs
+/// back into the map. Exists so a serialized `CompilerResult` can be loaded
+/// again (e.g. to run the checker over output that was streamed to disk).
+fn deserialize_in_progress<'de, T, D>(
+    deserializer: D,
+) -> Result<HashMap<ImplementedGate<T>, usize>, D::Error>
+where
+    T: GateImplementation + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let pairs: Vec<(ImplementedGate<T>, usize)> = Vec::deserialize(deserializer)?;
+    Ok(pairs.into_iter().collect())
+}
+
 impl<G: GateImplementation> Step<G> {
     pub fn apply_completions(
         &mut self,
@@ -535,12 +549,16 @@ impl<G: GateImplementation> Step<G> {
         for ig in done {
             self.in_progress.remove(&ig);
             let effect = map_effect_fn(&ig.gate, &ig.implementation, &self.map);
-            // The only site that ever writes to a step's map. `make_mut` clones
-            // the underlying `QubitMap` only if this `Rc` is actually shared at
-            // this point (it isn't, in every call path below — this always runs
-            // on a step that was just freshly constructed for `apply_completions`,
-            // before any candidate steps are cloned from it).
-            Arc::make_mut(&mut self.map).extend(effect);
+            // The only site that ever writes to a step's map. The step's `Arc` is
+            // shared with its predecessor in the step history (`Transition::apply`
+            // clones the `Arc`, not the map), so `make_mut` deep-clones the whole
+            // map — necessary when there is an effect to apply (the predecessor
+            // must keep the old map), pure waste when there isn't: most gate types
+            // have no map effect at all, and unguarded this cloned the full map
+            // once per completing gate.
+            if !effect.is_empty() {
+                Arc::make_mut(&mut self.map).extend(effect);
+            }
         }
     }
 
@@ -705,13 +723,13 @@ pub trait Architecture {
     fn topology(&self) -> &Topology;
 }
 
-#[derive(Debug, Serialize, Clone, Hash, PartialEq, Eq)]
+#[derive(Debug, Serialize, Deserialize, Clone, Hash, PartialEq, Eq)]
 pub struct ImplementedGate<T: GateImplementation> {
     pub gate: Gate,
     pub implementation: T,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct CompilerResult<T: GateImplementation> {
     pub steps: Vec<Step<T>>,
     pub transitions: Vec<String>,

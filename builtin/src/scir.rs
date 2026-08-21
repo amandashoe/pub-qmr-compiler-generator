@@ -4,7 +4,7 @@ use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use itertools::Itertools;
 use petgraph::{graph::NodeIndex, Graph};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use rand::Rng;
 
 use rayon::prelude::*;
@@ -179,7 +179,7 @@ pub fn square_sparse_layout(alg_qubit_count: usize) -> ScirArchitecture {
         topology: OnceCell::new(),
     };
 }
-#[derive(Debug, Serialize, Clone, Hash, PartialEq, Eq)]
+#[derive(Debug, Serialize, Deserialize, Clone, Hash, PartialEq, Eq)]
 pub struct ScirGateImplementation {
     ancillae: Vec<Location>,
 }
@@ -1880,11 +1880,19 @@ fn compress_reconcile_result(
 fn reconcile_by_reversal(
     chunk_result: &CompilerResult<ScirGateImplementation>,
 ) -> CompilerResult<ScirGateImplementation> {
-    let registry = default_registry();
-    let map_effect_fn = registry.map_effect_fn();
+    reversal_from_moves(
+        forward_moves_of(&chunk_result.steps),
+        chunk_result.steps.last().unwrap().map.clone(),
+    )
+}
 
-    // Extract (alg_qubit, from_loc, to_loc) for each step where an alg qubit moved.
-    let forward_moves: Vec<(Qubit, Location, Location)> = chunk_result.steps
+/// Extracts (alg_qubit, from_loc, to_loc) for each consecutive-step pair where an
+/// algorithm qubit moved. This is the entire input a reversal bridge needs from a
+/// piece's history, and it's tiny compared to the history itself — which lets the
+/// streaming assembly drop a piece's full step list before its outgoing bridge is
+/// built (see `scir_solve_parallel_merge_streaming`).
+fn forward_moves_of(steps: &[ScirStep]) -> Vec<(Qubit, Location, Location)> {
+    steps
         .windows(2)
         .flat_map(|w| {
             let (prev, next) = (&w[0], &w[1]);
@@ -1896,11 +1904,21 @@ fn reconcile_by_reversal(
                 })
                 .collect::<Vec<_>>()
         })
-        .collect();
+        .collect()
+}
+
+/// The mechanical reversal itself: replays `forward_moves` backwards starting from
+/// `end_map`, landing exactly back at wherever those moves originally started.
+fn reversal_from_moves(
+    forward_moves: Vec<(Qubit, Location, Location)>,
+    end_map: Arc<QubitMap>,
+) -> CompilerResult<ScirGateImplementation> {
+    let registry = default_registry();
+    let map_effect_fn = registry.map_effect_fn();
 
     let mut current = ScirStep {
         time: 0,
-        map: chunk_result.steps.last().unwrap().map.clone(),
+        map: end_map,
         implemented_gates: HashSet::default(),
         in_progress: HashMap::default(),
     };
@@ -1944,6 +1962,13 @@ fn reconcile_by_reversal(
     }
 
     CompilerResult { steps, transitions: transitions_taken, cost, thread_id: None, elapsed_time: None }
+}
+
+/// Public accessor for the same unseeded random algorithm-qubit placement the
+/// `scir_solve_*` entry points use internally, for callers (like the CLI's
+/// streaming mode) that need to build the map themselves.
+pub fn scir_random_alg_map(circ: &Circuit, arch: &ScirArchitecture) -> QubitMap {
+    random_alg_map(circ, arch)
 }
 
 fn random_alg_map(circ: &Circuit, arch: &ScirArchitecture) -> QubitMap {
@@ -2509,6 +2534,262 @@ pub fn scir_solve_parallel_merge_with_map(
     debug_assert!(pieces_iter.next().is_none());
 
     combine_results(sequence)
+}
+
+/// Counters for a streamed parallel-merge run (`scir_solve_parallel_merge_streaming`),
+/// standing in for the fields a caller would otherwise read off the returned
+/// `CompilerResult` — which streaming deliberately never materialises.
+pub struct StreamSummary {
+    pub steps: usize,
+    pub transitions: usize,
+    pub cost: f64,
+    /// steps + non-"id" transitions, matching the CLI's `pre_compress_depth`.
+    pub pre_compress_depth: usize,
+}
+
+/// Incrementally writes a `CompilerResult`-shaped JSON object, one stitched piece at
+/// a time, replicating `combine_results` + `offset_result` semantics (time offsets,
+/// the boundary "id" transition between consecutive results) without ever holding
+/// more than one piece in memory. Steps are written as they arrive; the (small)
+/// transitions list is buffered and written into the envelope at `finish`.
+struct StreamedResultWriter<W: std::io::Write> {
+    out: W,
+    wrote_any_step: bool,
+    wrote_any_result: bool,
+    time_offset: usize,
+    transitions: Vec<String>,
+    steps_written: usize,
+    cost: f64,
+}
+
+impl<W: std::io::Write> StreamedResultWriter<W> {
+    fn new(mut out: W) -> std::io::Result<Self> {
+        out.write_all(b"{\"steps\":[")?;
+        Ok(StreamedResultWriter {
+            out,
+            wrote_any_step: false,
+            wrote_any_result: false,
+            time_offset: 0,
+            transitions: Vec::new(),
+            steps_written: 0,
+            cost: 0.0,
+        })
+    }
+
+    /// Appends one stitched result, mirroring what `combine_results` does when it
+    /// concatenates: a boundary "id" transition ahead of every result after the
+    /// first, every step time (and in-progress finish time) shifted by the running
+    /// offset, and the offset advanced past this result's last step.
+    fn append(&mut self, result: CompilerResult<ScirGateImplementation>) -> std::io::Result<()> {
+        if result.steps.is_empty() {
+            return Ok(());
+        }
+        if self.wrote_any_result {
+            self.transitions.push("id".to_string());
+        }
+        let last_time = result.steps.last().map(|s| s.time).unwrap_or(0);
+        for step in result.steps {
+            let shifted = ScirStep {
+                time: step.time + self.time_offset,
+                map: step.map,
+                implemented_gates: step.implemented_gates,
+                in_progress: step.in_progress.into_iter()
+                    .map(|(ig, finish)| (ig, finish + self.time_offset))
+                    .collect(),
+            };
+            if self.wrote_any_step {
+                self.out.write_all(b",")?;
+            }
+            serde_json::to_writer(&mut self.out, &shifted)
+                .map_err(std::io::Error::other)?;
+            self.wrote_any_step = true;
+            self.steps_written += 1;
+        }
+        self.transitions.extend(result.transitions);
+        self.cost += result.cost;
+        self.time_offset += last_time + 1;
+        self.wrote_any_result = true;
+        Ok(())
+    }
+
+    fn finish(mut self) -> std::io::Result<StreamSummary> {
+        let non_id = self.transitions.iter().filter(|t| t.as_str() != "id").count();
+        let summary = StreamSummary {
+            steps: self.steps_written,
+            transitions: self.transitions.len(),
+            cost: self.cost,
+            pre_compress_depth: self.steps_written + non_id,
+        };
+        self.out.write_all(b"],\"transitions\":")?;
+        serde_json::to_writer(&mut self.out, &self.transitions)
+            .map_err(std::io::Error::other)?;
+        write!(
+            self.out,
+            ",\"cost\":{},\"thread_id\":null,\"elapsed_time\":null,\"pre_compress_depth\":{}}}",
+            self.cost, summary.pre_compress_depth
+        )?;
+        self.out.flush()?;
+        Ok(summary)
+    }
+}
+
+/// What the emitter keeps of an already-written piece so its *outgoing* bridge can
+/// still be built after the piece's full step history has been dropped: the net
+/// move list (input to `reversal_from_moves`) and the ending map. Both are tiny
+/// next to the history itself.
+struct GapSource {
+    moves: Vec<(Qubit, Location, Location)>,
+    end_map: Arc<QubitMap>,
+}
+
+/// Memory-bounded variant of `scir_solve_parallel_merge_with_map` that writes the
+/// result JSON incrementally instead of returning it.
+///
+/// Identical pipeline and identical output shape, different lifetimes: chunks are
+/// solved in waves of (at most) rayon's thread count, each stitched piece is written
+/// to `out` and dropped as soon as its seam with the next piece is resolved, and a
+/// piece's outgoing bridge is rebuilt from its retained `GapSource` rather than its
+/// full history. Peak memory is therefore proportional to one wave of chunk
+/// histories, not the whole circuit — the full-result assembly that
+/// `scir_solve_parallel_merge_with_map` (and everything downstream of it) performs
+/// is exactly what this exists to avoid.
+///
+/// Two deliberate divergences from the in-RAM path, neither observable in the
+/// output's validity: boundary seam circuits are solved sequentially as their two
+/// chunks land (in-RAM solves them as one parallel batch), and trimming interleaves
+/// with solving instead of running as one pass — each chunk's head/tail regions are
+/// disjoint (`adjusted <= len/2`, captured pre-trim), so the order the two trims
+/// happen in does not change what either removes.
+pub fn scir_solve_parallel_merge_streaming<W: std::io::Write>(
+    circ: &Circuit,
+    arch: &ScirArchitecture,
+    n_chunks: usize,
+    merge_layers: usize,
+    m0: QubitMap,
+    out: W,
+) -> std::io::Result<StreamSummary> {
+    let chunks = chunk_circuit(circ, n_chunks);
+    let n = chunks.len();
+    let wave = rayon::current_num_threads().max(1);
+
+    let mut writer = StreamedResultWriter::new(out)?;
+    // The previously written piece's bridge source, plus the head bridge of the
+    // piece about to be written (both needed to build the gap between them).
+    let mut pending_gap: Option<GapSource> = None;
+
+    // Solved-but-not-yet-consumed chunks, each with its pre-trim `adjusted`.
+    let mut solved: std::collections::VecDeque<(CompilerResult<ScirGateImplementation>, usize)> =
+        std::collections::VecDeque::new();
+    let mut next_to_solve = 0usize;
+
+    let mut solve_more = |solved: &mut std::collections::VecDeque<_>, next_to_solve: &mut usize| {
+        if *next_to_solve >= n {
+            return;
+        }
+        let end = (*next_to_solve + wave).min(n);
+        let batch: Vec<(CompilerResult<ScirGateImplementation>, usize)> = chunks
+            [*next_to_solve..end]
+            .par_iter()
+            .map(|chunk| {
+                let mut result = scir_solve_with_map(chunk, arch, &m0);
+                drain_in_progress(&mut result);
+                let adjusted = merge_layers.min(result.steps.len() / 2);
+                (result, adjusted)
+            })
+            .collect();
+        solved.extend(batch);
+        *next_to_solve = end;
+    };
+
+    // Writes `piece` (skipping empties, matching the in-RAM retain filter), emitting
+    // the gap from the previously written piece first. `head_bridge` is this piece's
+    // own captured trimmed-off head (None for boundary pieces and untrimmed chunks).
+    let mut emit = |writer: &mut StreamedResultWriter<W>,
+                    pending_gap: &mut Option<GapSource>,
+                    piece: CompilerResult<ScirGateImplementation>,
+                    head_bridge: Option<Vec<ScirStep>>|
+     -> std::io::Result<()> {
+        if piece.steps.is_empty() {
+            return Ok(());
+        }
+        if let Some(prev) = pending_gap.take() {
+            let reversed = reversal_from_moves(prev.moves, prev.end_map);
+            let gap = match &head_bridge {
+                Some(bridge_steps) => {
+                    combine_results(vec![reversed, replay_head_bridge(bridge_steps)])
+                }
+                None => reversed,
+            };
+            writer.append(gap)?;
+        }
+        // Capture this piece's own outgoing-bridge source before the history is
+        // consumed by the writer. The head-bridge prefix ends with a clone of the
+        // piece's first step, so concatenating the two move lists is the same as
+        // extracting over the chained history (the junction pair moves nothing).
+        let mut moves = head_bridge.as_deref().map(forward_moves_of).unwrap_or_default();
+        moves.extend(forward_moves_of(&piece.steps));
+        *pending_gap = Some(GapSource {
+            moves,
+            end_map: piece.steps.last().unwrap().map.clone(),
+        });
+        writer.append(piece)
+    };
+
+    if merge_layers == 0 || n <= 1 {
+        for _ in 0..n {
+            if solved.is_empty() {
+                solve_more(&mut solved, &mut next_to_solve);
+            }
+            let (piece, _) = solved.pop_front().unwrap();
+            emit(&mut writer, &mut pending_gap, piece, None)?;
+        }
+        return writer.finish();
+    }
+
+    // The head bridge captured while trimming chunk i+1 at seam i belongs to the
+    // *middle* piece of chunk i+1, which is only emitted at seam i+1 — held here
+    // in between.
+    let mut pending_head_bridge: Option<Vec<ScirStep>> = None;
+
+    for i in 0..n {
+        // Seam i needs chunks i and i+1 solved.
+        while solved.len() < 2 && next_to_solve < n {
+            solve_more(&mut solved, &mut next_to_solve);
+        }
+
+        if i + 1 < n {
+            let (mut middle, adjusted_i) = solved.pop_front().unwrap();
+            let mut boundary_gates = take_tail_gates(&mut middle, adjusted_i);
+            let (next_chunk, adjusted_next) = solved.front_mut().unwrap();
+            let (head_gates, head_bridge_next) = take_head_gates(next_chunk, *adjusted_next);
+            boundary_gates.extend(head_gates);
+            if !middle.steps.is_empty() {
+                drain_in_progress(&mut middle);
+            }
+
+            let mut bc = circuit_from_gates(&boundary_gates);
+            bc.qubits = circ.qubits.clone();
+            let mut boundary = scir_solve_with_map(&bc, arch, &m0);
+            drain_in_progress(&mut boundary);
+
+            // The head bridge captured here belongs to chunk i+1 (the next middle
+            // piece); stash it alongside the queued chunk by re-tagging the queue
+            // entry is unnecessary — it is only ever needed for the emission right
+            // after this boundary, and the boundary itself never has one.
+            let middle_head_bridge = std::mem::replace(&mut pending_head_bridge, head_bridge_next);
+            emit(&mut writer, &mut pending_gap, middle, middle_head_bridge)?;
+            emit(&mut writer, &mut pending_gap, boundary, None)?;
+        } else {
+            let (mut middle, _) = solved.pop_front().unwrap();
+            if !middle.steps.is_empty() {
+                drain_in_progress(&mut middle);
+            }
+            let middle_head_bridge = pending_head_bridge.take();
+            emit(&mut writer, &mut pending_gap, middle, middle_head_bridge)?;
+        }
+    }
+
+    writer.finish()
 }
 
 #[cfg(test)]

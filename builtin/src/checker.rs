@@ -271,6 +271,72 @@ mod tests {
         }
     }
 
+    /// The streaming variant must produce output that, loaded back, is exactly as
+    /// valid as the in-RAM path's result: full checker pass plus every circuit
+    /// gate implemented exactly once. This round-trips through the actual JSON
+    /// bytes the CLI would write, so it also covers the serialize/deserialize
+    /// pair (including the in_progress seq encoding).
+    #[test]
+    fn parallel_merge_streaming_output_is_valid() {
+        use crate::scir::{
+            scir_random_alg_map, scir_solve_parallel_merge_streaming, scir_transitions,
+            ScirGateImplementation,
+        };
+        use solver::structures::CompilerResult;
+
+        let circ = extract_scmr_gates("../demo/3_17_13.qasm");
+        let arch = test_compact(circ.qubits.len());
+        for merge_layers in [0usize, 2] {
+            let m0 = scir_random_alg_map(&circ, &arch);
+            let mut buf: Vec<u8> = Vec::new();
+            let summary =
+                scir_solve_parallel_merge_streaming(&circ, &arch, 3, merge_layers, m0, &mut buf)
+                    .expect("streaming solve should succeed");
+
+            let result: CompilerResult<ScirGateImplementation> =
+                serde_json::from_slice(&buf).expect("streamed JSON should parse back");
+            assert_eq!(result.steps.len(), summary.steps);
+            assert_eq!(result.transitions.len(), summary.transitions);
+            assert_eq!(
+                result.transitions.len(),
+                result.steps.len() - 1,
+                "transitions/steps invariant"
+            );
+
+            let mut seen: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+            for s in &result.steps {
+                for ig in &s.implemented_gates {
+                    *seen.entry(ig.gate.id).or_insert(0) += 1;
+                }
+            }
+            for gate in &circ.gates {
+                match seen.get(&gate.id) {
+                    Some(1) => {}
+                    Some(n) => panic!(
+                        "merge_layers={}: gate {} implemented {} times, expected exactly once",
+                        merge_layers, gate.id, n
+                    ),
+                    None => panic!(
+                        "merge_layers={}: gate {} not implemented in streamed result",
+                        merge_layers, gate.id
+                    ),
+                }
+            }
+
+            let registry = default_registry();
+            let transitions = |step: &crate::scir::ScirStep| scir_transitions(step, &arch);
+            match check_result(&result, &arch, &registry, &transitions) {
+                Ok(()) => {}
+                Err(errors) => panic!(
+                    "merge_layers={}: checker found {} error(s): {:?}",
+                    merge_layers,
+                    errors.len(),
+                    errors
+                ),
+            }
+        }
+    }
+
     /// With `merge_layers == 0` this is pure per-chunk solve + reconciliation
     /// (no re-solved boundary circuits) — exercised separately since it skips
     /// the boundary-circuit path entirely.
