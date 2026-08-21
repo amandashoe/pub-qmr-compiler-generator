@@ -237,17 +237,12 @@ mod tests {
         }
     }
 
-    /// `scir_solve_parallel_merge` deliberately skips reconciliation (see its doc
-    /// comment): every chunk and every re-solved seam starts from the same fixed
-    /// map, but a chunk's own internal routing can still relocate qubits via a
-    /// Move transition, so the concatenated result is not guaranteed to pass
-    /// `check_result` at chunk boundaries. What must still hold is that every
-    /// circuit gate is implemented exactly once — no gate lost or duplicated by
-    /// the split/re-solve/splice process — which this checks directly instead of
-    /// through the full checker.
+    /// `scir_solve_parallel_merge` now reconciles every seam (chunk boundary or
+    /// re-solved merge circuit) with Move gates, so — unlike its first pass — the
+    /// spliced result should pass the full checker, not just a gate-coverage check.
     #[test]
-    fn parallel_merge_solve_implements_every_gate_exactly_once() {
-        use crate::scir::scir_solve_parallel_merge;
+    fn parallel_merge_solve_produces_valid_result() {
+        use crate::scir::{scir_solve_parallel_merge, scir_transitions};
         let circ = extract_scmr_gates("../demo/3_17_13.qasm");
         let arch = test_compact(circ.qubits.len());
         let result = scir_solve_parallel_merge(&circ, &arch, 3, 2);
@@ -267,15 +262,21 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), circ.gates.len(), "no extra gates should appear");
+
+        let registry = default_registry();
+        let transitions = |step: &crate::scir::ScirStep| scir_transitions(step, &arch);
+        match check_result(&result, &arch, &registry, &transitions) {
+            Ok(()) => {}
+            Err(errors) => panic!("checker found {} error(s): {:?}", errors.len(), errors),
+        }
     }
 
-    /// With `merge_layers == 0` this is pure per-chunk solve + concatenation
-    /// (FastLS's behavior when `routing_merge_layers == 0`) — same coverage
-    /// guarantee, exercised separately since it skips the boundary-circuit path
-    /// entirely.
+    /// With `merge_layers == 0` this is pure per-chunk solve + reconciliation
+    /// (no re-solved boundary circuits) — exercised separately since it skips
+    /// the boundary-circuit path entirely.
     #[test]
-    fn parallel_merge_solve_with_zero_merge_layers_implements_every_gate() {
-        use crate::scir::scir_solve_parallel_merge;
+    fn parallel_merge_solve_with_zero_merge_layers_produces_valid_result() {
+        use crate::scir::{scir_solve_parallel_merge, scir_transitions};
         let circ = extract_scmr_gates("../demo/3_17_13.qasm");
         let arch = test_compact(circ.qubits.len());
         let result = scir_solve_parallel_merge(&circ, &arch, 4, 0);
@@ -285,6 +286,13 @@ mod tests {
         for gate in &circ.gates {
             assert!(all_implemented.contains(&gate.id),
                 "gate {} not implemented with merge_layers=0", gate.id);
+        }
+
+        let registry = default_registry();
+        let transitions = |step: &crate::scir::ScirStep| scir_transitions(step, &arch);
+        match check_result(&result, &arch, &registry, &transitions) {
+            Ok(()) => {}
+            Err(errors) => panic!("checker found {} error(s): {:?}", errors.len(), errors),
         }
     }
 
