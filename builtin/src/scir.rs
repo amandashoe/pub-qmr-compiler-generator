@@ -1103,6 +1103,7 @@ pub fn reconcile_maps(
     let mut steps = vec![current.clone()];
     let mut transitions_taken: Vec<String> = vec![];
     let mut cost = 0.0;
+    let dist_field = DistanceField::for_targets(arch, to);
 
     loop {
         let all_done = to.iter()
@@ -1129,8 +1130,8 @@ pub fn reconcile_maps(
                 if let Some(ig) = &t.gate {
                     if ig.gate.qubits[0] != *q { continue; }
                     let dest = current.map[&ig.gate.qubits[1]].location;
-                    let delta = graph_dist(arch, dest, target_ps.location) as i64
-                        - graph_dist(arch, cur_loc, target_ps.location) as i64;
+                    let delta = dist_field.dist(target_ps.location, dest) as i64
+                        - dist_field.dist(target_ps.location, cur_loc) as i64;
                     if best.as_ref().map_or(true, |&(_, d)| delta < d) {
                         best = Some((ScirTransition { gate: Some(ig.clone()), duration: t.duration }, delta));
                     }
@@ -1436,11 +1437,58 @@ fn do_reconcile(
     }
 }
 
-/// Graph distance between two locations (unblocked shortest path length in hops).
-fn graph_dist(arch: &ScirArchitecture, from: Location, to: Location) -> usize {
-    shortest_path(arch, vec![from], vec![to], vec![])
-        .map(|p| p.len().saturating_sub(1))
-        .unwrap_or(usize::MAX / 2)
+/// Unblocked BFS distance from `source` to every location in `topology`, indexed by
+/// dense node id. Unreachable locations get `usize::MAX / 2` (matches `graph_dist`'s
+/// old fallback for "no path").
+fn bfs_distances(topology: &Topology, source: Location) -> Vec<usize> {
+    let mut dist = vec![usize::MAX / 2; topology.len()];
+    let Some(start) = topology.id(source) else { return dist };
+    dist[start as usize] = 0;
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back(start);
+    while let Some(node) = queue.pop_front() {
+        let d = dist[node as usize];
+        for &next in topology.neighbors(node) {
+            if dist[next as usize] > d + 1 {
+                dist[next as usize] = d + 1;
+                queue.push_back(next);
+            }
+        }
+    }
+    dist
+}
+
+/// Precomputed unblocked hop-distance from every algorithm-qubit target location in a
+/// reconciliation's `to` map to every location in the architecture.
+///
+/// `reconcile_maps`/`reconcile_sabre` re-evaluate "distance to target" for every
+/// candidate move, for every misplaced qubit, on every iteration of their outer loop —
+/// with a fresh `shortest_path` BFS per evaluation, that's O(iterations * candidates *
+/// misplaced qubits) BFS runs over the same handful of unblocked, static targets. Since
+/// the grid is unblocked and the targets don't change during reconciliation, one BFS per
+/// target (there are at most as many as the circuit has algorithm qubits) computed once
+/// up front turns every later lookup into an O(1) array index.
+struct DistanceField<'a> {
+    topology: &'a Topology,
+    by_target: HashMap<Location, Vec<usize>>,
+}
+
+impl<'a> DistanceField<'a> {
+    fn for_targets(arch: &'a ScirArchitecture, to: &QubitMap) -> Self {
+        let topology = arch.topology();
+        let mut by_target = HashMap::default();
+        for (_, ps) in to.iter().filter(|(q, _)| !q.is_ancilla()) {
+            by_target.entry(ps.location).or_insert_with(|| bfs_distances(topology, ps.location));
+        }
+        DistanceField { topology, by_target }
+    }
+
+    fn dist(&self, target: Location, from: Location) -> usize {
+        match (self.by_target.get(&target), self.topology.id(from)) {
+            (Some(d), Some(id)) => d[id as usize],
+            _ => usize::MAX / 2,
+        }
+    }
 }
 
 /// SABRE-style reconciliation. Scores each candidate MOVE by how much it reduces
@@ -1468,6 +1516,7 @@ fn reconcile_sabre(
         .filter(|(q, _)| !q.is_ancilla())
         .map(|(q, ps)| (*q, ps.location))
         .collect();
+    let dist_field = DistanceField::for_targets(arch, to);
 
     // Per-qubit decay: recently-moved qubits get penalised so others get a turn.
     let mut decay: HashMap<Qubit, f64> = HashMap::default();
@@ -1499,8 +1548,8 @@ fn reconcile_sabre(
                 let dest   = current.map[&ig.gate.qubits[1]].location;
                 let tgt    = targets[&q];
 
-                let delta_h = (graph_dist(arch, dest, tgt) as f64
-                    - graph_dist(arch, q_loc, tgt) as f64)
+                let delta_h = (dist_field.dist(tgt, dest) as f64
+                    - dist_field.dist(tgt, q_loc) as f64)
                     / n_misplaced;
                 let score = delta_h + decay.get(&q).copied().unwrap_or(0.0);
 
