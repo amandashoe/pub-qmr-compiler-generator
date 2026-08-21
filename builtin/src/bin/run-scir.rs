@@ -7,9 +7,21 @@ use builtin::scir::{
     scir_solve_parallel_merge, scir_solve_parallel_merge_with_map, scir_solve_par,
     scir_transitions, ReconcileStrategy,
 };
+use builtin::scir::ScirGateImplementation;
 use clap::{Parser, ValueEnum};
+use serde::Serialize;
 use serde_json;
+use solver::structures::CompilerResult;
 use solver::utils::{self, IOError};
+
+/// `CompilerResult` plus the CLI-computed pre-compression depth, streamed as one
+/// flat JSON object (identical shape to the old `to_value`-then-insert output).
+#[derive(Serialize)]
+struct OutputResult<'a> {
+    #[serde(flatten)]
+    result: &'a CompilerResult<ScirGateImplementation>,
+    pre_compress_depth: usize,
+}
 
 #[derive(Clone, ValueEnum)]
 enum Arch {
@@ -136,16 +148,23 @@ fn main() -> Result<(), IOError> {
         }
     }
 
-    let mut val = serde_json::to_value(&res).map_err(IOError::OutputErr)?;
-    if let Some(obj) = val.as_object_mut() {
-        obj.insert("pre_compress_depth".to_string(), (pre_compress_steps + pre_compress_moves).into());
-    }
+    // Stream the result straight to the writer. The previous `serde_json::to_value`
+    // round-trip (used to splice in `pre_compress_depth`) materialised the whole
+    // result as a `Value` tree first — BTree nodes plus an owned `String` key per
+    // map entry per step — which measured 15-20x the size of the native structs
+    // (3.6 GB live for a 62k-step result, the dominant cost of the entire run).
+    // A `#[serde(flatten)]` wrapper adds the extra field with no intermediate tree.
+    let out = OutputResult {
+        result: &res,
+        pre_compress_depth: pre_compress_steps + pre_compress_moves,
+    };
 
     match args.output {
         Some(path) => {
             let file = std::fs::File::create(&path).expect("failed to create output file");
-            serde_json::to_writer(file, &val).map_err(IOError::OutputErr)
+            serde_json::to_writer(std::io::BufWriter::new(file), &out).map_err(IOError::OutputErr)
         }
-        None => serde_json::to_writer(std::io::stdout(), &val).map_err(IOError::OutputErr),
+        None => serde_json::to_writer(std::io::BufWriter::new(std::io::stdout()), &out)
+            .map_err(IOError::OutputErr),
     }
 }
