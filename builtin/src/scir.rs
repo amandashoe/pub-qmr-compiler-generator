@@ -1245,83 +1245,6 @@ fn combine_results(
     }
 }
 
-/// Mints ancilla ids that can never collide with a "native" id (`Qubit::new_ancilla`
-/// of a real architecture location), by numbering past the architecture's own location
-/// range. `apply_seam_rename` uses this to defuse a conflicting native id already used
-/// by the piece being renamed, before that piece receives the incoming seam rename.
-struct FreshAncillaIds {
-    next: usize,
-}
-
-impl FreshAncillaIds {
-    fn new(arch: &ScirArchitecture) -> Self {
-        FreshAncillaIds { next: arch.width * arch.height }
-    }
-
-    fn mint(&mut self) -> Qubit {
-        let id = Qubit::new_ancilla(Location::new(self.next));
-        self.next += 1;
-        id
-    }
-}
-
-/// Extends a seam rename — `build_ancilla_rename(rec_end_map, next_piece_step0)`,
-/// mapping `piece`'s own label at each shared location to whatever `rec` actually calls
-/// it — with fresh-id substitutions that defuse any conflict between one of its targets
-/// and a label `piece` already, independently, uses for something else. This combined
-/// map must then be applied (via plain `rename_result`) to `piece` *and* to whatever
-/// reconciliation follows it, so both stay identical at the instant they share.
-///
-/// Keying the rename by `piece`'s own actual label at each location (rather than by
-/// "the" native id for that location) matters because `piece`'s own step 0 isn't always
-/// a fresh, nothing-has-moved-yet snapshot: a chunk whose head got trimmed for a merge
-/// boundary (`take_head_gates`) starts mid-solve, so some entity may already have moved
-/// off its own native home before step 0 is even reached — `build_ancilla_rename` looks
-/// up `piece`'s actual current label at each location directly, so this is correct
-/// either way.
-///
-/// The rename's targets are a reconciliation's own raw labels — an artifact of wherever
-/// its greedy move search happened to create or displace them — not a free choice, since
-/// that reconciliation can't be relabeled without desyncing it from the piece already
-/// spliced in before it. `piece` was solved completely independently, though, and the
-/// *same* label can genuinely mean two different things: the reconciliation's ending map
-/// might leave an ancilla at some location L sitting under a label that isn't in the
-/// rename's domain at all (typically because `piece` itself holds an algorithm qubit at
-/// L, so nothing there contributed a rename entry) while, *later* in `piece`'s own
-/// trajectory, that algorithm qubit moves off L and `piece` mints a fresh ancilla there
-/// under that exact same label — a second, unrelated entity claiming the name the
-/// incoming rename is about to introduce. Left alone, that's exactly the collision this
-/// function exists to defuse: not by changing the rename's target, but by relabeling the
-/// conflicting entry to a freshly minted id first, freeing the name for the incoming
-/// rename to use.
-///
-/// A reconciliation's ending map generally *permutes* the same set of labels among
-/// themselves — reshuffled by whatever moves its own greedy search made, but never
-/// inventing or destroying one — so a target is usually itself some other entry's domain
-/// key, and gets renamed away by that entry in this same batch: that's a safe, bijective
-/// cycle, not a collision, and `rename_result`'s one simultaneous substitution handles it
-/// correctly. The real conflict case above is exactly the one where the target is *not*
-/// also a domain key.
-fn resolve_seam_rename(
-    piece: &CompilerResult<ScirGateImplementation>,
-    rename: &HashMap<Qubit, Qubit>,
-    fresh_ids: &mut FreshAncillaIds,
-) -> HashMap<Qubit, Qubit> {
-    if rename.is_empty() { return HashMap::default(); }
-
-    let piece_keys: HashSet<Qubit> = piece.steps.iter()
-        .flat_map(|s| s.map.keys().copied())
-        .collect();
-
-    let mut combined = rename.clone();
-    for &target in rename.values() {
-        if !rename.contains_key(&target) && piece_keys.contains(&target) {
-            combined.insert(target, fresh_ids.mint());
-        }
-    }
-    combined
-}
-
 /// Renames ancilla qubit IDs throughout a result using `rename`, a map from old to new IDs.
 /// Ancilla IDs are arbitrary labels, so renaming them consistently across all steps,
 /// gates, and transition strings preserves the physical semantics of the result.
@@ -1709,6 +1632,145 @@ fn reconcile_by_reversal_compressed(
     }
 
     CompilerResult { steps, transitions: transitions_taken, cost, thread_id: None, elapsed_time: None }
+}
+
+/// Like `reconcile_by_reversal`, but replays *every* recorded move forward — in
+/// original order, not reversed — using freshly synthesized Move gates with random
+/// ids, exactly like that function's own synthesized reversal moves. It only ever
+/// reads position deltas between consecutive steps (`.windows(2)` over
+/// `chunk_result.steps`) and never touches `chunk_result`'s own `implemented_gates`, so
+/// it's safe to call on a history whose gates have been (or will be) migrated
+/// elsewhere for independent re-solving: reusing that history's *own* realizations
+/// directly would count each such gate as implemented twice.
+///
+/// Deliberately *not* loop-compressed (contrast `reconcile_by_reversal_compressed`):
+/// compression only promises to restore each algorithm qubit's own net position, not
+/// which specific ancilla ends up at each location along the way — chained swaps that
+/// share an intermediate ancilla mean skipping "cancelled" hops can land a *different*
+/// (but functionally valid) ancilla permutation than the original. That's fine when
+/// the result only needs to reconcile against a target that doesn't care about ancilla
+/// identity, but here the far end must match this piece's own already-solved kept
+/// portion exactly, ancilla for ancilla — so every recorded hop is replayed.
+///
+/// Used by `scir_solve_parallel_merge_with_map` to replay a chunk's own captured,
+/// trimmed-off head (see `take_head_gates`) back onto a seam, without resurrecting the
+/// gate implementations that were extracted out of it for the boundary-merge circuit
+/// to re-solve fresh.
+fn replay_forward(
+    chunk_result: &CompilerResult<ScirGateImplementation>,
+) -> CompilerResult<ScirGateImplementation> {
+    let registry = default_registry();
+    let map_effect_fn = registry.map_effect_fn();
+
+    let forward_moves: Vec<(Qubit, Location, Location)> = chunk_result.steps
+        .windows(2)
+        .flat_map(|w| {
+            let (prev, next) = (&w[0], &w[1]);
+            prev.map.iter()
+                .filter(|(q, _)| !q.is_ancilla())
+                .filter_map(|(q, prev_ps)| {
+                    let next_loc = next.map.get(q)?.location;
+                    (prev_ps.location != next_loc).then_some((*q, prev_ps.location, next_loc))
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+
+    let mut current = ScirStep {
+        time: 0,
+        map: chunk_result.steps.first().unwrap().map.clone(),
+        implemented_gates: HashSet::default(),
+        in_progress: HashMap::default(),
+    };
+    let mut steps = vec![current.clone()];
+    let mut transitions_taken: Vec<String> = vec![];
+    let mut cost = 0.0;
+
+    // Mirror image of `reconcile_by_reversal`'s loop: `alg_q` starts at `from_loc`
+    // (this history's original source) and needs to *arrive* at `to_loc`, so the swap
+    // partner is whichever ancilla currently sits at `to_loc`, not `from_loc`.
+    for (alg_q, from_loc, to_loc) in forward_moves.into_iter() {
+        if current.map.get(&alg_q).map(|ps| ps.location) != Some(from_loc) {
+            continue; // already moved on by an earlier step
+        }
+        let anc_q = match current.map.iter()
+            .find(|(_, ps)| ps.location == to_loc)
+            .map(|(q, _)| *q)
+        {
+            Some(q) if q.is_ancilla() => q,
+            _ => continue, // to_loc occupied by an alg qubit; skip
+        };
+        let ig = ImplementedGate {
+            gate: Gate {
+                operation: Operation::Move,
+                qubits: vec![alg_q, anc_q],
+                id: rand::thread_rng().gen(),
+            },
+            implementation: ScirGateImplementation { ancillae: vec![] },
+        };
+        let t = ScirTransition { gate: Some(ig), duration: 2 };
+        transitions_taken.push(t.repr());
+        cost += 2.0;
+        current = t.apply(&current);
+        current.apply_completions(&map_effect_fn);
+        steps.push(current.clone());
+        while !current.in_progress.is_empty() {
+            let id_t = ScirTransition { gate: None, duration: 0 };
+            transitions_taken.push(id_t.repr());
+            cost += 1.0;
+            current = id_t.apply(&current);
+            current.apply_completions(&map_effect_fn);
+            steps.push(current.clone());
+        }
+    }
+
+    CompilerResult { steps, transitions: transitions_taken, cost, thread_id: None, elapsed_time: None }
+}
+
+/// Bridges `piece`'s actual (possibly tail-trimmed) end back to `m0` by mechanically
+/// reversing its own recorded moves (`reconcile_by_reversal` — deliberately the
+/// uncompressed variant; see `replay_forward` for why) — no search, and (since a plain
+/// full reversal always lands exactly back where it started, ancilla for ancilla) no
+/// leftover ancilla state to reconcile or rename either.
+///
+/// If `piece` was itself head-trimmed, `head_bridge` is its own captured, removed
+/// prefix (see `take_head_gates`) — the piece's *real* start was `m0`, the kept
+/// portion's own moves only reverse back to wherever the head-trim cut it off.
+/// Prepending that prefix before reversing extends the reversal to cover the piece's
+/// entire original history, so it still lands at true `m0` rather than stopping short.
+fn bridge_to_m0(
+    piece: &CompilerResult<ScirGateImplementation>,
+    head_bridge: Option<&[ScirStep]>,
+) -> CompilerResult<ScirGateImplementation> {
+    match head_bridge {
+        Some(bridge_steps) => {
+            let steps: Vec<ScirStep> = bridge_steps.iter().chain(piece.steps.iter()).cloned().collect();
+            let full = CompilerResult {
+                steps,
+                transitions: Vec::new(),
+                cost: 0.0,
+                thread_id: None,
+                elapsed_time: None,
+            };
+            reconcile_by_reversal(&full)
+        }
+        None => reconcile_by_reversal(piece),
+    }
+}
+
+/// Replays a piece's own captured head bridge (`take_head_gates`) forward: "m0 -> this
+/// piece's current start", using freshly synthesized moves (`replay_forward_compressed`)
+/// rather than the bridge's original steps' own gate realizations, which have been
+/// migrated elsewhere for independent re-solving.
+fn replay_head_bridge(bridge_steps: &[ScirStep]) -> CompilerResult<ScirGateImplementation> {
+    let full = CompilerResult {
+        steps: bridge_steps.to_vec(),
+        transitions: Vec::new(),
+        cost: 0.0,
+        thread_id: None,
+        elapsed_time: None,
+    };
+    replay_forward(&full)
 }
 
 /// Post-process any reconciliation result by cancelling loops in each qubit's trajectory.
@@ -2225,17 +2287,35 @@ fn take_tail_gates(result: &mut CompilerResult<ScirGateImplementation>, n: usize
 
 /// Removes and returns the gates of `result`'s first `n` steps, shortening it
 /// in place to the steps after them. Mirrors FastLS's `routing.drain(..adjusted_layers)`.
-fn take_head_gates(result: &mut CompilerResult<ScirGateImplementation>, n: usize) -> Vec<Gate> {
+/// Removes and returns the gates of `result`'s first `n` steps, shortening it in
+/// place to the steps after them, and also returns the removed prefix's own steps
+/// (`None` if nothing was removed) — the piece was solved fresh from `m0`, so this
+/// prefix *is* "m0 -> the piece's new start", ready for `bridge_to_m0`/
+/// `replay_head_bridge` to turn into a seam bridge without a search.
+fn take_head_gates(
+    result: &mut CompilerResult<ScirGateImplementation>,
+    n: usize,
+) -> (Vec<Gate>, Option<Vec<ScirStep>>) {
     let n_steps = n.min(result.steps.len());
-    let removed_steps: Vec<_> = result.steps.drain(..n_steps).collect();
+    if n_steps == 0 {
+        return (Vec::new(), None);
+    }
+    let removed_steps: Vec<ScirStep> = result.steps.drain(..n_steps).collect();
     // See `take_tail_gates`: the first `n_steps` transitions describe exactly
     // the removed prefix and must be dropped along with it.
     let n_transitions = n_steps.min(result.transitions.len());
     result.transitions.drain(..n_transitions);
-    removed_steps
-        .into_iter()
-        .flat_map(|s| s.implemented_gates.into_iter().map(|ig| ig.gate))
-        .collect()
+    let gates = removed_steps.iter()
+        .flat_map(|s| s.implemented_gates.iter().map(|ig| ig.gate.clone()))
+        .collect();
+    // `bridge_to_m0`/`replay_head_bridge` derive moves from position deltas between
+    // *consecutive* steps, so the bridge needs to reach all the way to this piece's
+    // new first step, not stop one transition short of it — hence the extra clone.
+    let mut steps = removed_steps;
+    if let Some(first_kept) = result.steps.first() {
+        steps.push(first_kept.clone());
+    }
+    (gates, Some(steps))
 }
 
 /// Solves `circ` by splitting it into `n_chunks` pieces (see `chunk_circuit`)
@@ -2298,8 +2378,12 @@ pub fn scir_solve_parallel_merge_with_map(
         })
         .collect();
 
-    let mut pieces = if merge_layers == 0 || results.len() <= 1 {
-        results
+    let (mut pieces, mut piece_head_bridge): (
+        Vec<CompilerResult<ScirGateImplementation>>,
+        Vec<Option<Vec<ScirStep>>>,
+    ) = if merge_layers == 0 || results.len() <= 1 {
+        let n = results.len();
+        (results, vec![None; n])
     } else {
         // One boundary circuit per seam between adjacent chunks, built from the
         // tail gates of the chunk before it and the head gates of the chunk
@@ -2308,13 +2392,16 @@ pub fn scir_solve_parallel_merge_with_map(
         // `adjusted_layers`: that's what keeps tail+head from ever trying to
         // remove more steps than the chunk has.
         let mut boundary_gates: Vec<Vec<Gate>> = vec![Vec::new(); results.len() - 1];
+        let mut head_bridges: Vec<Option<Vec<ScirStep>>> = vec![None; results.len()];
         for i in 0..results.len() {
             let adjusted = merge_layers.min(results[i].steps.len() / 2);
             if i + 1 < results.len() {
                 boundary_gates[i].extend(take_tail_gates(&mut results[i], adjusted));
             }
             if i > 0 {
-                boundary_gates[i - 1].extend(take_head_gates(&mut results[i], adjusted));
+                let (gates, bridge) = take_head_gates(&mut results[i], adjusted);
+                boundary_gates[i - 1].extend(gates);
+                head_bridges[i] = bridge;
             }
             // A gate that started in the kept portion but was due to *complete*
             // during the now-removed tail leaves a dangling `in_progress` entry:
@@ -2348,88 +2435,78 @@ pub fn scir_solve_parallel_merge_with_map(
             })
             .collect();
 
-        // Interleave: results[0], merged[0], results[1], merged[1], ..., results[last].
+        // Interleave: results[0], merged[0], results[1], merged[1], ..., results[last],
+        // carrying each results[i]'s head bridge (see `take_head_gates`) along with it —
+        // merged pieces are fresh, untrimmed solves and never have one.
         let mut sequence = Vec::with_capacity(results.len() + merged.len());
-        let mut results_iter = results.into_iter();
+        let mut bridges = Vec::with_capacity(results.len() + merged.len());
+        let mut results_iter = results.into_iter().zip(head_bridges);
         let mut merged_iter = merged.into_iter();
-        if let Some(first) = results_iter.next() {
+        if let Some((first, first_bridge)) = results_iter.next() {
             sequence.push(first);
+            bridges.push(first_bridge);
         }
         for m in merged_iter.by_ref() {
             sequence.push(m);
-            if let Some(r) = results_iter.next() {
+            bridges.push(None);
+            if let Some((r, b)) = results_iter.next() {
                 sequence.push(r);
+                bridges.push(b);
             }
         }
         debug_assert!(results_iter.next().is_none());
-        sequence
+        (sequence, bridges)
     };
 
     // A chunk fully consumed by its two neighbouring boundaries (when
     // `merge_layers` is at least half the chunk's own length on both sides)
     // leaves a legitimately empty "middle" here: its gates already migrated
-    // into the boundary circuits above, so the placeholder carries no
-    // information and can just be dropped rather than reconciled around.
-    pieces.retain(|p| !p.steps.is_empty());
+    // into the boundary circuits above — themselves fresh, untrimmed solves — so
+    // the placeholder, and whatever head bridge it carried, can just be dropped
+    // rather than reconciled around: its two surviving neighbours are still each
+    // a plain "starts at m0" piece with nothing lost.
+    let (kept_pieces, kept_bridges): (Vec<_>, Vec<_>) = pieces.into_iter().zip(piece_head_bridge)
+        .filter(|(p, _)| !p.steps.is_empty())
+        .unzip();
+    pieces = kept_pieces;
+    piece_head_bridge = kept_bridges;
 
     if pieces.len() <= 1 {
         return combine_results(pieces);
     }
 
-    // Bridge every seam with Move-based reconciliation, computed in parallel:
-    // each reconciliation only depends on its own two (already-solved) pieces,
-    // not on any other seam. Alg-qubit identity is invariant under the
-    // ancilla-only renaming applied below, so it's correct to compute every
-    // reconciliation from the original, not-yet-renamed pieces up front.
+    // Bridge every seam mechanically, computed in parallel: reverse the piece before
+    // it back to `m0` (`bridge_to_m0` — every piece started at `m0`, so a plain
+    // reversal always lands exactly back there, with no search and no leftover
+    // ancilla state to reconcile or rename), then, if the piece after it was itself
+    // head-trimmed, replay its own captured head bridge straight back on
+    // (`replay_head_bridge` — "m0 -> that piece's start", using freshly synthesized
+    // moves rather than resurrecting gate realizations that were migrated into a
+    // boundary-merge circuit for independent re-solving). Each gap depends only on its
+    // own two neighbouring pieces.
     let gap_recs: Vec<CompilerResult<ScirGateImplementation>> = (0..pieces.len() - 1)
         .into_par_iter()
         .map(|i| {
-            let from = &pieces[i].steps.last().unwrap().map;
-            let to = &pieces[i + 1].steps[0].map;
-            reconcile_maps(from, to, arch)
+            let reversed = bridge_to_m0(&pieces[i], piece_head_bridge[i].as_deref());
+            match &piece_head_bridge[i + 1] {
+                Some(bridge_steps) => combine_results(vec![reversed, replay_head_bridge(bridge_steps)]),
+                None => reversed,
+            }
         })
         .collect();
 
-    // Splice pieces and their bridging reconciliations together, threading an
-    // ancilla rename across each seam exactly like `scir_solve_chunked_with_map`
-    // does: both the next piece and the reconciliation leading into it carry
-    // whatever renaming is currently in effect, and a new renaming is derived
-    // from that reconciliation's own ending map for the seam after it (see
-    // `resolve_seam_rename` for why a seam rename's targets are a reconciliation's own
-    // raw labels, why it's keyed by the next piece's own actual per-location labels
-    // rather than assumed-native ones, and how a conflict with an unrelated use of a
-    // label in the piece being renamed gets defused rather than silently colliding).
-    let mut sequence: Vec<CompilerResult<ScirGateImplementation>> = Vec::with_capacity(pieces.len() * 2 - 1);
-    let mut rename: HashMap<Qubit, Qubit> = HashMap::default();
-    let mut fresh_ids = FreshAncillaIds::new(arch);
-    let n_pieces = pieces.len();
-    let mut pieces: Vec<Option<CompilerResult<ScirGateImplementation>>> = pieces.into_iter().map(Some).collect();
-    let mut gap_recs: Vec<Option<CompilerResult<ScirGateImplementation>>> = gap_recs.into_iter().map(Some).collect();
-
-    for i in 0..n_pieces {
-        let piece = pieces[i].take().unwrap();
-        let combined = resolve_seam_rename(&piece, &rename, &mut fresh_ids);
-        let piece = rename_result(piece, &combined);
-
-        match gap_recs.get_mut(i).and_then(Option::take) {
-            Some(rec) => {
-                // `rec`'s first step is `piece`'s original last step, so it must go
-                // through this exact same combined map to stay identical to it —
-                // never a fresh one of `rec`'s own, which would desync the two.
-                let rec = rename_result(rec, &combined);
-                rename = match pieces.get(i + 1).and_then(|p| p.as_ref()) {
-                    Some(next_piece) => build_ancilla_rename(&rec.steps.last().unwrap().map, &next_piece.steps[0].map),
-                    None => HashMap::default(),
-                };
-
-                sequence.push(piece);
-                sequence.push(rec);
-            }
-            None => {
-                sequence.push(piece);
-            }
+    let mut sequence = Vec::with_capacity(pieces.len() * 2 - 1);
+    let mut pieces_iter = pieces.into_iter();
+    if let Some(first) = pieces_iter.next() {
+        sequence.push(first);
+    }
+    for rec in gap_recs {
+        sequence.push(rec);
+        if let Some(p) = pieces_iter.next() {
+            sequence.push(p);
         }
     }
+    debug_assert!(pieces_iter.next().is_none());
 
     combine_results(sequence)
 }
