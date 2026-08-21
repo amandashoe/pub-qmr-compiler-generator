@@ -1244,43 +1244,10 @@ fn combine_results(
     }
 }
 
-/// A Move-based reconciliation only ever relocates algorithm qubits — it never deletes
-/// a map entry, so any ancilla it created (or inherited from the piece before it) along
-/// the way that isn't present in the following piece's own map is still, physically,
-/// sitting at that location. Since a step's map can only change via an explicit
-/// transition, that entry has to be threaded into every later step too, or the seam's
-/// "id" transition would make it silently disappear with nothing to explain the change.
-fn inject_carry(
-    result: &mut CompilerResult<ScirGateImplementation>,
-    extra: &HashMap<Qubit, PatchState>,
-) {
-    if extra.is_empty() { return; }
-    for step in &mut result.steps {
-        let map = Arc::make_mut(&mut step.map);
-        for (q, ps) in extra {
-            match map.get(q) {
-                Some(existing) => debug_assert_eq!(
-                    existing.location, ps.location,
-                    "carried ancilla id collided with an unrelated entry already present"
-                ),
-                None => {
-                    debug_assert!(
-                        !map.values().any(|other| other.location == ps.location),
-                        "carried-forward ancilla's location is already occupied by a different qubit"
-                    );
-                    map.insert(*q, ps.clone());
-                }
-            }
-        }
-    }
-}
-
 /// Mints ancilla ids that can never collide with a "native" id (`Qubit::new_ancilla`
 /// of a real architecture location), by numbering past the architecture's own location
-/// range. Used to relabel carried-forward debt: without this, a carried entry's original
-/// (native) id could coincide with an unrelated ancilla the next piece later creates
-/// natively at that same location number — two distinct physical events that just
-/// happen to share a location, not the same identity.
+/// range. `apply_seam_rename` uses this to defuse a conflicting native id already used
+/// by the piece being renamed, before that piece receives the incoming seam rename.
 struct FreshAncillaIds {
     next: usize,
 }
@@ -1297,54 +1264,61 @@ impl FreshAncillaIds {
     }
 }
 
-/// Decides how a reconciliation's (`rec`'s) ending ancilla state hands off to the next
-/// piece, and makes that handoff collision-proof.
+/// Extends a seam rename — `build_ancilla_rename(rec_end_map, next_piece_step0)`,
+/// mapping `piece`'s own label at each shared location to whatever `rec` actually calls
+/// it — with fresh-id substitutions that defuse any conflict between one of its targets
+/// and a label `piece` already, independently, uses for something else. This combined
+/// map must then be applied (via plain `rename_result`) to `piece` *and* to whatever
+/// reconciliation follows it, so both stay identical at the instant they share.
 ///
-/// Every ancilla entry in `rec`'s last step is first relabeled with a freshly minted id
-/// (see `FreshAncillaIds`): `rec`'s own raw ids are an artifact of wherever its greedy
-/// move search happened to create them, and reusing one directly risks colliding with
-/// some unrelated ancilla anywhere else in the spliced timeline that coincidentally
-/// picked the same native label (this did happen in practice — two different seams'
-/// reconciliations both routing through the same popular native ancilla location — and
-/// a straight rename-by-value silently drops one of the two colliding entries via a
-/// `HashMap` collect). Fresh ids can't collide with anything, so this is safe by
-/// construction.
+/// Keying the rename by `piece`'s own actual label at each location (rather than by
+/// "the" native id for that location) matters because `piece`'s own step 0 isn't always
+/// a fresh, nothing-has-moved-yet snapshot: a chunk whose head got trimmed for a merge
+/// boundary (`take_head_gates`) starts mid-solve, so some entity may already have moved
+/// off its own native home before step 0 is even reached — `build_ancilla_rename` looks
+/// up `piece`'s actual current label at each location directly, so this is correct
+/// either way.
 ///
-/// Once relabeled, each entry becomes either:
-/// - a `rename` entry (`native_id_at_location -> fresh_id`), if the next piece's own
-///   starting map already occupies that location at time 0 — this is exactly the case
-///   `scir_solve_chunked_with_map` handles: the next piece's own routing will reference
-///   that location's canonical native id, so pointing it at the fresh id keeps identity
-///   continuous across the seam; or
-/// - a `carry` entry (`fresh_id -> PatchState`), otherwise — nothing in the next piece's
-///   own map claims that location yet, so the ancilla is still physically parked there
-///   and has to be threaded into every later step (`inject_carry`) until it's naturally
-///   reused, rather than silently vanishing at the seam's "id" transition.
-fn reconcile_ancilla_handoff(
-    rec: CompilerResult<ScirGateImplementation>,
-    next_start: &QubitMap,
+/// The rename's targets are a reconciliation's own raw labels — an artifact of wherever
+/// its greedy move search happened to create or displace them — not a free choice, since
+/// that reconciliation can't be relabeled without desyncing it from the piece already
+/// spliced in before it. `piece` was solved completely independently, though, and the
+/// *same* label can genuinely mean two different things: the reconciliation's ending map
+/// might leave an ancilla at some location L sitting under a label that isn't in the
+/// rename's domain at all (typically because `piece` itself holds an algorithm qubit at
+/// L, so nothing there contributed a rename entry) while, *later* in `piece`'s own
+/// trajectory, that algorithm qubit moves off L and `piece` mints a fresh ancilla there
+/// under that exact same label — a second, unrelated entity claiming the name the
+/// incoming rename is about to introduce. Left alone, that's exactly the collision this
+/// function exists to defuse: not by changing the rename's target, but by relabeling the
+/// conflicting entry to a freshly minted id first, freeing the name for the incoming
+/// rename to use.
+///
+/// A reconciliation's ending map generally *permutes* the same set of labels among
+/// themselves — reshuffled by whatever moves its own greedy search made, but never
+/// inventing or destroying one — so a target is usually itself some other entry's domain
+/// key, and gets renamed away by that entry in this same batch: that's a safe, bijective
+/// cycle, not a collision, and `rename_result`'s one simultaneous substitution handles it
+/// correctly. The real conflict case above is exactly the one where the target is *not*
+/// also a domain key.
+fn resolve_seam_rename(
+    piece: &CompilerResult<ScirGateImplementation>,
+    rename: &HashMap<Qubit, Qubit>,
     fresh_ids: &mut FreshAncillaIds,
-) -> (CompilerResult<ScirGateImplementation>, HashMap<Qubit, Qubit>, HashMap<Qubit, PatchState>) {
-    let occupied: HashSet<Location> = next_start.values().map(|ps| ps.location).collect();
+) -> HashMap<Qubit, Qubit> {
+    if rename.is_empty() { return HashMap::default(); }
 
-    let fresh_rename: HashMap<Qubit, Qubit> = rec.steps.last().unwrap().map.iter()
-        .filter(|(q, _)| q.is_ancilla())
-        .map(|(q, _)| (*q, fresh_ids.mint()))
+    let piece_keys: HashSet<Qubit> = piece.steps.iter()
+        .flat_map(|s| s.map.keys().copied())
         .collect();
-    let rec = rename_result(rec, &fresh_rename);
 
-    let mut rename = HashMap::default();
-    let mut carry = HashMap::default();
-    let end_map = &rec.steps.last().unwrap().map;
-    for &new_q in fresh_rename.values() {
-        let ps = end_map.get(&new_q).expect("just renamed to this id").clone();
-        if occupied.contains(&ps.location) {
-            rename.insert(Qubit::new_ancilla(ps.location), new_q);
-        } else {
-            carry.insert(new_q, ps);
+    let mut combined = rename.clone();
+    for &target in rename.values() {
+        if !rename.contains_key(&target) && piece_keys.contains(&target) {
+            combined.insert(target, fresh_ids.mint());
         }
     }
-    (rec, rename, carry)
+    combined
 }
 
 /// Renames ancilla qubit IDs throughout a result using `rename`, a map from old to new IDs.
@@ -1364,6 +1338,10 @@ fn rename_result(
 
     let steps = result.steps.into_iter().map(|step| {
         let map: QubitMap = step.map.iter().map(|(q, ps)| (rq(q), ps.clone())).collect();
+        debug_assert_eq!(
+            map.len(), step.map.len(),
+            "rename_result collision: two entries renamed to the same qubit id"
+        );
         let map = Arc::new(map);
         let in_progress = step.in_progress.into_iter()
             .map(|(ig, t)| (rename_ig(ig), t)).collect();
@@ -2367,47 +2345,33 @@ pub fn scir_solve_parallel_merge_with_map(
     // ancilla rename across each seam exactly like `scir_solve_chunked_with_map`
     // does: both the next piece and the reconciliation leading into it carry
     // whatever renaming is currently in effect, and a new renaming is derived
-    // from that reconciliation's own ending map for the seam after it.
-    //
-    // `reconcile_maps`/`reconcile_sabre` only ever place algorithm qubits — unlike
-    // `scir_solve_chunked_with_map`'s default (Reversal), they don't guarantee the
-    // ending map sheds every ancilla back down to `to`'s exact footprint. Any ancilla
-    // left over (created by the bridge itself, or inherited from the piece before it)
-    // that the next piece's own map has no entry for at that location is threaded
-    // forward via `carry` alongside the rename, so the seam's map transition stays
-    // truthful instead of silently losing an entry.
+    // from that reconciliation's own ending map for the seam after it (see
+    // `resolve_seam_rename` for why a seam rename's targets are a reconciliation's own
+    // raw labels, why it's keyed by the next piece's own actual per-location labels
+    // rather than assumed-native ones, and how a conflict with an unrelated use of a
+    // label in the piece being renamed gets defused rather than silently colliding).
     let mut sequence: Vec<CompilerResult<ScirGateImplementation>> = Vec::with_capacity(pieces.len() * 2 - 1);
     let mut rename: HashMap<Qubit, Qubit> = HashMap::default();
-    let mut carry: HashMap<Qubit, PatchState> = HashMap::default();
     let mut fresh_ids = FreshAncillaIds::new(arch);
     let n_pieces = pieces.len();
     let mut pieces: Vec<Option<CompilerResult<ScirGateImplementation>>> = pieces.into_iter().map(Some).collect();
     let mut gap_recs: Vec<Option<CompilerResult<ScirGateImplementation>>> = gap_recs.into_iter().map(Some).collect();
 
     for i in 0..n_pieces {
-        let mut piece = pieces[i].take().unwrap();
-        if !rename.is_empty() {
-            piece = rename_result(piece, &rename);
-        }
-        if !carry.is_empty() {
-            inject_carry(&mut piece, &carry);
-        }
+        let piece = pieces[i].take().unwrap();
+        let combined = resolve_seam_rename(&piece, &rename, &mut fresh_ids);
+        let piece = rename_result(piece, &combined);
 
         match gap_recs.get_mut(i).and_then(Option::take) {
-            Some(mut rec) => {
-                if !rename.is_empty() {
-                    rec = rename_result(rec, &rename);
-                }
-                if !carry.is_empty() {
-                    inject_carry(&mut rec, &carry);
-                }
-
-                let next_start = &pieces[i + 1].as_ref().unwrap().steps[0].map;
-                let (renamed_rec, new_rename, new_carry) =
-                    reconcile_ancilla_handoff(rec, next_start, &mut fresh_ids);
-                rec = renamed_rec;
-                rename = new_rename;
-                carry = new_carry;
+            Some(rec) => {
+                // `rec`'s first step is `piece`'s original last step, so it must go
+                // through this exact same combined map to stay identical to it —
+                // never a fresh one of `rec`'s own, which would desync the two.
+                let rec = rename_result(rec, &combined);
+                rename = match pieces.get(i + 1).and_then(|p| p.as_ref()) {
+                    Some(next_piece) => build_ancilla_rename(&rec.steps.last().unwrap().map, &next_piece.steps[0].map),
+                    None => HashMap::default(),
+                };
 
                 sequence.push(piece);
                 sequence.push(rec);
